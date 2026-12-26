@@ -352,10 +352,6 @@ const systemDictionary = {
     "en": "Sunset",
     "de": "Sonnenuntergang"
   },
-  "Facade Orientation (0-360°)": {
-    "en": "Facade Orientation (0-360°)",
-    "de": "Ausrichtung der Fassade (0-360°)"
-  },
   "Wind Alarm Reset Delay (minutes)": {
     "en": "Wind Alarm Reset Delay (minutes)",
     "de": "Windalarm Rücksetzverzögerung (Minuten)"
@@ -429,3 +425,4 @@ const systemDictionary = {
     "de": "Schließen / Abfahren"
   }
 };
+

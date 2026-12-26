@@ -7,6 +7,7 @@
 'use strict';
 
 const utils = require('@iobroker/adapter-core');
+const SunCalc = require('suncalc');
 const shading = require('./lib/shading');
 
 class SunShadeControl extends utils.Adapter {
@@ -26,7 +27,7 @@ class SunShadeControl extends utils.Adapter {
     this.updateInterval = null;
     this.recalcTimeout = null;
     this.statesCache = {};
-    
+
     // Tracking adapter commands to detect manual override
     this.lastCommands = {};
     this.targetValues = {};
@@ -40,6 +41,52 @@ class SunShadeControl extends utils.Adapter {
   }
 
   /**
+   * Safely converts common ioBroker state values to boolean.
+   * @param {any} val
+   * @returns {boolean}
+   */
+  toBoolean(val) {
+    return val === true || val === 'true' || val === 1 || val === '1';
+  }
+
+  /**
+   * Parses a numeric configuration value while preserving valid 0 values.
+   * @param {any} val
+   * @param {number} fallback
+   * @returns {number}
+   */
+  parseNumber(val, fallback) {
+    if (val === undefined || val === null || val === '') {
+      return fallback;
+    }
+    const parsed = parseFloat(val);
+    return isNaN(parsed) ? fallback : parsed;
+  }
+
+  /**
+   * Parses an integer configuration value while preserving valid 0 values.
+   * @param {any} val
+   * @param {number} fallback
+   * @returns {number}
+   */
+  parseInteger(val, fallback) {
+    if (val === undefined || val === null || val === '') {
+      return fallback;
+    }
+    const parsed = parseInt(val, 10);
+    return isNaN(parsed) ? fallback : parsed;
+  }
+
+  /**
+   * Converts a device display name into a valid ioBroker object ID segment.
+   * @param {string} name
+   * @returns {string}
+   */
+  sanitizeDeviceName(name) {
+    return name.replace(/[^a-zA-Z0-9_-]/g, '_');
+  }
+
+  /**
    * Helper to check if the wind sensor value triggers a wind alarm.
    * @param {any} windVal
    * @returns {boolean}
@@ -48,16 +95,278 @@ class SunShadeControl extends utils.Adapter {
     if (windVal === undefined || windVal === null) return false;
     if (typeof windVal === 'boolean') {
       return windVal;
-    } else if (typeof windVal === 'string' && (windVal === 'true' || windVal === '1')) {
+    }
+    if (typeof windVal === 'string' && (windVal === 'true' || windVal === '1')) {
       return true;
-    } else {
-      const windSpeed = parseFloat(windVal);
-      const threshold = parseFloat(this.config.windThreshold) || 15;
-      if (!isNaN(windSpeed)) {
-        return windSpeed >= threshold;
-      }
+    }
+    const windSpeed = parseFloat(windVal);
+    if (!isNaN(windSpeed)) {
+      const threshold = this.parseNumber(this.config.windThreshold, 15);
+      return windSpeed >= threshold;
     }
     return false;
+  }
+
+  /**
+   * Helper to check if a fire alarm sensor value is active.
+   * @param {any} fireVal
+   * @returns {boolean}
+   */
+  isFireAlarm(fireVal) {
+    return this.toBoolean(fireVal) || fireVal === 'fire' || fireVal === 'alarm';
+  }
+
+  /**
+   * Helper to check if a window contact value indicates open.
+   * @param {any} contactVal
+   * @returns {boolean}
+   */
+  isContactOpen(contactVal) {
+    return this.toBoolean(contactVal) || contactVal === 'open';
+  }
+
+  /**
+   * Subscribes to a foreign sensor state and initializes its cached value.
+   * @param {string} stateId
+   * @param {string} label
+   * @returns {Promise<ioBroker.State | null | undefined>}
+   */
+  async subscribeSensor(stateId, label) {
+    if (!stateId) return null;
+    this.log.info(`Subscribing to ${label}: ${stateId}`);
+    await this.subscribeForeignStatesAsync(stateId);
+    const state = await this.getForeignStateAsync(stateId);
+    if (state) {
+      this.statesCache[stateId] = state.val;
+    }
+    return state;
+  }
+
+  /**
+   * Evaluates all global safety and shading trigger conditions from cached states.
+   * Shared between runCalculation(), getSimulationReport(), and getDeviceStatuses.
+   */
+  evaluateGlobalState() {
+    let frostProtectionActive = false;
+    if (this.config.frostStateId) {
+      frostProtectionActive = this.toBoolean(this.statesCache[this.config.frostStateId]);
+    }
+    if (this.config.tempSensorId) {
+      const currentTemp = parseFloat(this.statesCache[this.config.tempSensorId]);
+      const frostThreshold = this.parseNumber(this.config.frostTempThreshold, 0);
+      if (!isNaN(currentTemp) && currentTemp <= frostThreshold) {
+        frostProtectionActive = true;
+      }
+    }
+
+    const fireAlarmActive = this.config.fireSensorId
+      ? this.isFireAlarm(this.statesCache[this.config.fireSensorId])
+      : false;
+
+    const windAlarmActive = this.windAlarmActive;
+
+    const rainActive = this.config.rainSensorId
+      ? this.toBoolean(this.statesCache[this.config.rainSensorId])
+      : false;
+
+    let isPresent = true;
+    if (this.config.presenceSensorId) {
+      const presenceVal = this.statesCache[this.config.presenceSensorId];
+      if (presenceVal !== undefined && presenceVal !== null) {
+        isPresent = this.toBoolean(presenceVal);
+      }
+    }
+
+    let tempConditionMet = true;
+    if (this.config.tempSensorId) {
+      const currentTemp = parseFloat(this.statesCache[this.config.tempSensorId]);
+      const tempThreshold = this.parseNumber(this.config.tempThreshold, 23);
+      if (!isNaN(currentTemp)) {
+        tempConditionMet = currentTemp >= tempThreshold;
+        this.log.debug(`Temperature check: current ${currentTemp}°C, threshold ${tempThreshold}°C -> met: ${tempConditionMet}`);
+      } else {
+        this.log.debug('Temperature sensor value not available. Assuming met.');
+      }
+    }
+
+    let luxConditionMet = true;
+    if (this.config.luxSensorId) {
+      const currentLux = parseFloat(this.statesCache[this.config.luxSensorId]);
+      const luxThreshold = this.parseNumber(this.config.luxThreshold, 20000);
+      if (!isNaN(currentLux)) {
+        luxConditionMet = currentLux >= luxThreshold;
+        this.log.debug(`Lux check: current ${currentLux}, threshold ${luxThreshold} -> met: ${luxConditionMet}`);
+      } else {
+        this.log.debug('Lux sensor value not available. Assuming met.');
+      }
+    }
+
+    return {
+      frostProtectionActive,
+      fireAlarmActive,
+      windAlarmActive,
+      rainActive,
+      isPresent,
+      tempConditionMet,
+      luxConditionMet
+    };
+  }
+
+  /**
+   * Resolves the effective zone configuration for a device.
+   * @param {object} device
+   * @returns {object | null}
+   */
+  resolveArea(device) {
+    if (!this.config.areas || this.config.areas.length === 0) {
+      return null;
+    }
+    return this.config.areas.find(a => a.id === device.areaId)
+      || this.config.areas.find(a => a.id === 'global')
+      || this.config.areas[0];
+  }
+
+  /**
+   * Evaluates target height, tilt, and reason for a single device.
+   * Shared between runCalculation() and getSimulationReport().
+   * @param {object} device
+   * @param {{azimuth: number, elevation: number}} sunPos
+   * @param {Date} now
+   * @param {object} globalState
+   */
+  evaluateDevice(device, sunPos, now, globalState) {
+    const cleanName = this.sanitizeDeviceName(device.name);
+    const isAuto = this.statesCache[`${this.namespace}.devices.${cleanName}.auto`] !== false;
+    const contactOpen = device.contactId
+      ? this.isContactOpen(this.statesCache[device.contactId])
+      : false;
+
+    const {
+      frostProtectionActive,
+      fireAlarmActive,
+      windAlarmActive,
+      rainActive,
+      isPresent
+    } = globalState;
+
+    // Check Rain Action
+    let rainTriggered = false;
+    let rainHeight = 100;
+    let rainTilt = 0;
+    if (rainActive && device.rainAction && device.rainAction !== 'none') {
+      rainTriggered = true;
+      if (device.rainAction === 'open') {
+        rainHeight = 100;
+        rainTilt = shading.mapSlatAngleToPercent(0, device.invertTilt);
+      } else if (device.rainAction === 'close') {
+        rainHeight = 0;
+        rainTilt = 0;
+      }
+    }
+
+    // Check Presence / Away Action
+    let presenceTriggered = false;
+    let presenceHeight = 100;
+    let presenceTilt = 0;
+    if (!isPresent && this.config.awayAction && this.config.awayAction !== 'none') {
+      presenceTriggered = true;
+      if (this.config.awayAction === 'closeAll' || this.config.awayAction === 'lockClosed') {
+        presenceHeight = 0;
+        presenceTilt = 0;
+      } else if (this.config.awayAction === 'lockOpen') {
+        presenceHeight = 100;
+        presenceTilt = shading.mapSlatAngleToPercent(0, device.invertTilt);
+      }
+    }
+
+    const forceSafety = fireAlarmActive || windAlarmActive || contactOpen || rainTriggered || presenceTriggered;
+    const area = this.resolveArea(device);
+
+    let targetHeight = 100;
+    let targetTilt = shading.mapSlatAngleToPercent(0, device.invertTilt);
+    let shadingActive = false;
+    let skipped = false;
+    let reason = 'Normaler Tagesbetrieb';
+
+    if (fireAlarmActive) {
+      targetHeight = 100;
+      targetTilt = shading.mapSlatAngleToPercent(0, device.invertTilt);
+      reason = 'FEUERALARM (Auffahren)';
+    } else if (windAlarmActive) {
+      targetHeight = 100;
+      targetTilt = shading.mapSlatAngleToPercent(0, device.invertTilt);
+      reason = 'WINDALARM (Auffahren)';
+    } else if (contactOpen) {
+      targetHeight = this.parseInteger(device.contactOpenPos, 100);
+      targetTilt = shading.mapSlatAngleToPercent(0, device.invertTilt);
+      reason = `Aussperrschutz (Fenster offen, Position ${targetHeight}%)`;
+    } else if (rainTriggered) {
+      targetHeight = rainHeight;
+      targetTilt = rainTilt;
+      reason = `Regenschutz-Aktion "${device.rainAction}"`;
+    } else if (presenceTriggered) {
+      targetHeight = presenceHeight;
+      targetTilt = presenceTilt;
+      reason = `Abwesenheits-Aktion "${this.config.awayAction}"`;
+    } else if (frostProtectionActive) {
+      skipped = true;
+      reason = 'Frostschutz aktiv (Fahrt gesperrt)';
+    } else if (!this.isItDaytime(area, now)) {
+      targetHeight = 0;
+      targetTilt = 0;
+      reason = `Nachtbetrieb (Zone: ${area ? (area.name || area.id) : 'Global'})`;
+    } else {
+      const minElevation = this.parseNumber(device.minElevation, 5);
+      const elevationOk = sunPos.elevation >= minElevation;
+
+      const facadeAzimuth = this.parseNumber(device.facadeAzimuth, 180);
+      const tolerance = this.parseNumber(device.azimuthTolerance, 90);
+      const diff = Math.abs(sunPos.azimuth - facadeAzimuth);
+      const normalizedDiff = diff > 180 ? 360 - diff : diff;
+      const azimuthOk = normalizedDiff <= tolerance;
+
+      const profileAngle = shading.calculateProfileAngle(sunPos.azimuth, sunPos.elevation, facadeAzimuth);
+
+      if (profileAngle !== null && this.globalShadingActive && elevationOk && azimuthOk) {
+        shadingActive = true;
+        targetHeight = this.parseInteger(device.shadingHeight, 80);
+
+        if (device.type === 'venetian') {
+          const slatWidth = this.parseNumber(device.slatWidth, 80);
+          const slatSpacing = this.parseNumber(device.slatSpacing, 72);
+          const slatAngleDeg = shading.calculateSlatAngle(profileAngle, slatWidth, slatSpacing);
+          const rawTilt = shading.mapSlatAngleToPercent(slatAngleDeg, device.invertTilt);
+          const minTilt = this.parseNumber(device.minTiltPercent, 0);
+          const maxTilt = this.parseNumber(device.maxTiltPercent, 100);
+          const lowTilt = Math.min(minTilt, maxTilt);
+          const highTilt = Math.max(minTilt, maxTilt);
+          targetTilt = Math.max(lowTilt, Math.min(highTilt, rawTilt));
+          reason = `Hitzeschutz AKTIV (Profil: ${profileAngle.toFixed(1)}°, Lamelle: ${slatAngleDeg.toFixed(1)}°, begrenzt: ${targetTilt}%)`;
+        } else {
+          reason = 'Hitzeschutz AKTIV';
+        }
+      } else {
+        targetHeight = 100;
+        targetTilt = shading.mapSlatAngleToPercent(0, device.invertTilt);
+        reason = `Tagbetrieb - Keine Beschattung (Elevation/Azimut/Global ok: ${elevationOk}/${azimuthOk}/${this.globalShadingActive})`;
+      }
+    }
+
+    const actualTargetHeight = device.invertHeight ? 100 - targetHeight : targetHeight;
+
+    return {
+      cleanName,
+      isAuto,
+      contactOpen,
+      forceSafety,
+      area,
+      targetHeight,
+      actualTargetHeight,
+      targetTilt,
+      shadingActive,
+      skipped,
+      reason
+    };
   }
 
   /**
@@ -94,108 +403,51 @@ class SunShadeControl extends utils.Adapter {
     this.log.info(`Using coordinates: Latitude ${this.latitude}, Longitude ${this.longitude}`);
 
     // 2. Initialize device states and subscribe
-    if (!this.config.devices || this.config.devices.length === 0) {
+    if (!Array.isArray(this.config.devices) || this.config.devices.length === 0) {
       this.log.warn('No devices configured.');
     } else {
       await this.initDevices();
     }
 
     // 3. Subscribe to global sensors
-    if (this.config.tempSensorId) {
-      this.log.info(`Subscribing to temperature sensor: ${this.config.tempSensorId}`);
-      await this.subscribeForeignStatesAsync(this.config.tempSensorId);
-      const tempState = await this.getForeignStateAsync(this.config.tempSensorId);
-      if (tempState) {
-        this.statesCache[this.config.tempSensorId] = tempState.val;
-      }
+    await this.subscribeSensor(this.config.tempSensorId, 'temperature sensor');
+    await this.subscribeSensor(this.config.luxSensorId, 'brightness sensor');
+
+    const windState = await this.subscribeSensor(this.config.windSensorId, 'wind sensor');
+    if (windState) {
+      this.windAlarmActive = this.isWindAlarm(windState.val);
     }
 
-    if (this.config.luxSensorId) {
-      this.log.info(`Subscribing to brightness sensor: ${this.config.luxSensorId}`);
-      await this.subscribeForeignStatesAsync(this.config.luxSensorId);
-      const luxState = await this.getForeignStateAsync(this.config.luxSensorId);
-      if (luxState) {
-        this.statesCache[this.config.luxSensorId] = luxState.val;
-      }
-    }
-
-    if (this.config.windSensorId) {
-      this.log.info(`Subscribing to wind sensor: ${this.config.windSensorId}`);
-      await this.subscribeForeignStatesAsync(this.config.windSensorId);
-      const windState = await this.getForeignStateAsync(this.config.windSensorId);
-      if (windState) {
-        this.statesCache[this.config.windSensorId] = windState.val;
-        this.windAlarmActive = this.isWindAlarm(windState.val);
-      }
-    }
-
-    if (this.config.fireSensorId) {
-      this.log.info(`Subscribing to fire sensor: ${this.config.fireSensorId}`);
-      await this.subscribeForeignStatesAsync(this.config.fireSensorId);
-      const fireState = await this.getForeignStateAsync(this.config.fireSensorId);
-      if (fireState) {
-        this.statesCache[this.config.fireSensorId] = fireState.val;
-      }
-    }
-
-    if (this.config.holidaySensorId) {
-      this.log.info(`Subscribing to holiday sensor: ${this.config.holidaySensorId}`);
-      await this.subscribeForeignStatesAsync(this.config.holidaySensorId);
-      const holidayState = await this.getForeignStateAsync(this.config.holidaySensorId);
-      if (holidayState) {
-        this.statesCache[this.config.holidaySensorId] = holidayState.val;
-      }
-    }
-
-    if (this.config.frostStateId) {
-      this.log.info(`Subscribing to frost warning state: ${this.config.frostStateId}`);
-      await this.subscribeForeignStatesAsync(this.config.frostStateId);
-      const frostState = await this.getForeignStateAsync(this.config.frostStateId);
-      if (frostState) {
-        this.statesCache[this.config.frostStateId] = frostState.val;
-      }
-    }
-
-    if (this.config.rainSensorId) {
-      this.log.info(`Subscribing to rain sensor: ${this.config.rainSensorId}`);
-      await this.subscribeForeignStatesAsync(this.config.rainSensorId);
-      const rainState = await this.getForeignStateAsync(this.config.rainSensorId);
-      if (rainState) {
-        this.statesCache[this.config.rainSensorId] = rainState.val;
-      }
-    }
-
-    if (this.config.presenceSensorId) {
-      this.log.info(`Subscribing to presence sensor: ${this.config.presenceSensorId}`);
-      await this.subscribeForeignStatesAsync(this.config.presenceSensorId);
-      const presenceState = await this.getForeignStateAsync(this.config.presenceSensorId);
-      if (presenceState) {
-        this.statesCache[this.config.presenceSensorId] = presenceState.val;
-      }
-    }
+    await this.subscribeSensor(this.config.fireSensorId, 'fire sensor');
+    await this.subscribeSensor(this.config.holidaySensorId, 'holiday sensor');
+    await this.subscribeSensor(this.config.frostStateId, 'frost warning state');
+    await this.subscribeSensor(this.config.rainSensorId, 'rain sensor');
+    await this.subscribeSensor(this.config.presenceSensorId, 'presence sensor');
 
     // Subscribe to area In-Bed states
-    if (this.config.areas && this.config.areas.length > 0) {
+    if (Array.isArray(this.config.areas)) {
       for (const area of this.config.areas) {
         if (area.inBedId) {
-          this.log.info(`Subscribing to In-Bed sensor for zone ${area.name || area.id}: ${area.inBedId}`);
-          await this.subscribeForeignStatesAsync(area.inBedId);
-          const inBedState = await this.getForeignStateAsync(area.inBedId);
-          if (inBedState) {
-            this.statesCache[area.inBedId] = inBedState.val;
-          }
+          await this.subscribeSensor(area.inBedId, `In-Bed sensor for zone ${area.name || area.id}`);
         }
       }
     }
+
+    await this.setStateAsync('info.connection', true, true);
 
     // 4. Run first calculation
     await this.runCalculation();
 
     // 5. Start periodic update timer
-    const intervalMs = (this.config.updateInterval || 2) * 60 * 1000;
-    this.log.info(`Shading calculation timer started. Interval: ${this.config.updateInterval || 2} minutes.`);
+    const intervalMinutes = Math.max(1, this.parseNumber(this.config.updateInterval, 2));
+    const intervalMs = intervalMinutes * 60 * 1000;
+    this.log.info(`Shading calculation timer started. Interval: ${intervalMinutes} minutes.`);
     this.updateInterval = this.setInterval(async () => {
-      await this.runCalculation();
+      try {
+        await this.runCalculation();
+      } catch (err) {
+        this.log.error(`Error in periodic shading calculation: ${err.message}`);
+      }
     }, intervalMs);
   }
 
@@ -206,14 +458,11 @@ class SunShadeControl extends utils.Adapter {
     for (const device of this.config.devices) {
       if (!device.name) continue;
 
-      const cleanName = device.name.replace(/[^a-zA-Z0-9_-]/g, '_');
-      
-      // Create auto control channel & states
+      const cleanName = this.sanitizeDeviceName(device.name);
+
       await this.extendObjectAsync(`devices.${cleanName}`, {
         type: 'channel',
-        common: {
-          name: device.name
-        },
+        common: { name: device.name },
         native: {}
       });
 
@@ -256,14 +505,11 @@ class SunShadeControl extends utils.Adapter {
         native: {}
       });
 
-      // Subscribe to our own auto control state
       await this.subscribeStatesAsync(`devices.${cleanName}.auto`);
 
-      // Read current values of our states
       const autoState = await this.getStateAsync(`devices.${cleanName}.auto`);
       this.statesCache[`${this.namespace}.devices.${cleanName}.auto`] = autoState ? autoState.val : true;
 
-      // Subscribe to foreign actuator states (to detect manual adjustment)
       if (device.stateHeight) {
         this.log.debug(`Subscribing to actuator height: ${device.stateHeight}`);
         await this.subscribeForeignStatesAsync(device.stateHeight);
@@ -284,7 +530,6 @@ class SunShadeControl extends utils.Adapter {
         }
       }
 
-      // Subscribe to contact sensors
       if (device.contactId) {
         this.log.debug(`Subscribing to window contact: ${device.contactId}`);
         await this.subscribeForeignStatesAsync(device.contactId);
@@ -303,89 +548,25 @@ class SunShadeControl extends utils.Adapter {
     const now = new Date();
     const sunPos = shading.calculateSunPosition(this.latitude, this.longitude, now);
 
-    // Update solar info states
     await this.setStateAsync('sun.azimuth', sunPos.azimuth, true);
     await this.setStateAsync('sun.elevation', sunPos.elevation, true);
     await this.setStateAsync('sun.lastUpdate', now.toISOString(), true);
 
     this.log.debug(`Calculated solar position: Azimuth ${sunPos.azimuth}°, Elevation ${sunPos.elevation}°`);
 
-    // Check Frost Protection
-    let frostProtectionActive = false;
-    if (this.config.frostStateId) {
-      const frostVal = this.statesCache[this.config.frostStateId];
-      frostProtectionActive = frostVal === true || frostVal === 'true' || frostVal === 1 || frostVal === '1';
-    }
-    // Also check temperature against frostTempThreshold
-    if (this.config.tempSensorId) {
-      const currentTemp = parseFloat(this.statesCache[this.config.tempSensorId]);
-      const threshold = parseFloat(this.config.frostTempThreshold) || 0;
-      if (!isNaN(currentTemp) && currentTemp <= threshold) {
-        frostProtectionActive = true;
-      }
-    }
-    if (frostProtectionActive) {
+    const globalState = this.evaluateGlobalState();
+
+    if (globalState.frostProtectionActive) {
       this.log.debug('Frost protection is active. Movements will be blocked for non-emergency situations.');
     }
-
-    // Check global safety conditions
-    let fireAlarmActive = false;
-    if (this.config.fireSensorId) {
-      const fireVal = this.statesCache[this.config.fireSensorId];
-      fireAlarmActive = fireVal === true || fireVal === 'true' || fireVal === 1 || fireVal === '1' || fireVal === 'fire' || fireVal === 'alarm';
-    }
-
-    let windAlarmActive = this.windAlarmActive;
-
-    if (fireAlarmActive) {
+    if (globalState.fireAlarmActive) {
       this.log.warn('FIRE ALARM TRIGGERED! All blinds and shutters will be raised for safety.');
     }
-    if (windAlarmActive) {
+    if (globalState.windAlarmActive) {
       this.log.warn('WIND ALARM TRIGGERED! Blinds will be raised to prevent damage.');
     }
 
-    // Check Rain Sensor
-    let rainActive = false;
-    if (this.config.rainSensorId) {
-      const rainVal = this.statesCache[this.config.rainSensorId];
-      rainActive = rainVal === true || rainVal === 'true' || rainVal === 1 || rainVal === '1';
-    }
-
-    // Check Presence Sensor
-    let isPresent = true;
-    if (this.config.presenceSensorId) {
-      const presenceVal = this.statesCache[this.config.presenceSensorId];
-      if (presenceVal !== undefined && presenceVal !== null) {
-        isPresent = presenceVal === true || presenceVal === 'true' || presenceVal === 1 || presenceVal === '1';
-      }
-    }
-
-    // Check global shading conditions
-    let tempConditionMet = true;
-    if (this.config.tempSensorId) {
-      const currentTemp = parseFloat(this.statesCache[this.config.tempSensorId]);
-      const threshold = parseFloat(this.config.tempThreshold) || 23;
-      if (!isNaN(currentTemp)) {
-        tempConditionMet = currentTemp >= threshold;
-        this.log.debug(`Temperature check: current ${currentTemp}°C, threshold ${threshold}°C -> met: ${tempConditionMet}`);
-      } else {
-        this.log.debug(`Temperature sensor value not available. Assuming met.`);
-      }
-    }
-
-    let luxConditionMet = true;
-    if (this.config.luxSensorId) {
-      const currentLux = parseFloat(this.statesCache[this.config.luxSensorId]);
-      const threshold = parseFloat(this.config.luxThreshold) || 20000;
-      if (!isNaN(currentLux)) {
-        luxConditionMet = currentLux >= threshold;
-        this.log.debug(`Lux check: current ${currentLux}, threshold ${threshold} -> met: ${luxConditionMet}`);
-      } else {
-        this.log.debug(`Lux sensor value not available. Assuming met.`);
-      }
-    }
-
-    const globalShadingTriggeredTarget = tempConditionMet && luxConditionMet;
+    const globalShadingTriggeredTarget = globalState.tempConditionMet && globalState.luxConditionMet;
 
     // Apply delays (hysteresis) to shading trigger
     if (!this.firstRunDone) {
@@ -402,7 +583,9 @@ class SunShadeControl extends utils.Adapter {
 
       if (globalShadingTriggeredTarget !== this.globalShadingActive) {
         const timeDiffMins = (Date.now() - this.shadingTargetChangeTime) / 60000;
-        const delayLimit = globalShadingTriggeredTarget ? (parseFloat(this.config.shadingStartDelay) || 2) : (parseFloat(this.config.shadingEndDelay) || 15);
+        const delayLimit = globalShadingTriggeredTarget
+          ? this.parseNumber(this.config.shadingStartDelay, 2)
+          : this.parseNumber(this.config.shadingEndDelay, 15);
         if (timeDiffMins >= delayLimit) {
           this.globalShadingActive = globalShadingTriggeredTarget;
           this.log.info(`Shading state successfully transitioned to ${this.globalShadingActive} after waiting ${timeDiffMins.toFixed(1)} minutes.`);
@@ -412,173 +595,45 @@ class SunShadeControl extends utils.Adapter {
       }
     }
 
-    const globalShadingTriggered = this.globalShadingActive;
-
-    // Process each device
-    for (const device of this.config.devices) {
+    const devices = Array.isArray(this.config.devices) ? this.config.devices : [];
+    for (const device of devices) {
       if (!device.name || !device.enabled) continue;
 
-      const cleanName = device.name.replace(/[^a-zA-Z0-9_-]/g, '_');
-      const isAuto = this.statesCache[`${this.namespace}.devices.${cleanName}.auto`] !== false;
+      const result = this.evaluateDevice(device, sunPos, now, globalState);
 
-      // 1. Check window contact (Aussperrschutz)
-      let contactOpen = false;
-      if (device.contactId) {
-        const contactVal = this.statesCache[device.contactId];
-        // Handle boolean true or 'open' string or number 1 as open
-        contactOpen = contactVal === true || contactVal === 'open' || contactVal === 1 || contactVal === '1';
-      }
-
-      // Check Rain Action
-      let rainTriggered = false;
-      let rainHeight = 100;
-      let rainTilt = 0;
-      if (rainActive && device.rainAction && device.rainAction !== 'none') {
-        rainTriggered = true;
-        if (device.rainAction === 'open') {
-          rainHeight = 100;
-          rainTilt = shading.mapSlatAngleToPercent(0, device.invertTilt);
-        } else if (device.rainAction === 'close') {
-          rainHeight = 0;
-          rainTilt = 0;
-        }
-      }
-
-      // Check Presence / Away Action
-      let presenceTriggered = false;
-      let presenceHeight = 100;
-      let presenceTilt = 0;
-      if (!isPresent && this.config.awayAction && this.config.awayAction !== 'none') {
-        presenceTriggered = true;
-        if (this.config.awayAction === 'closeAll' || this.config.awayAction === 'lockClosed') {
-          presenceHeight = 0;
-          presenceTilt = 0;
-        } else if (this.config.awayAction === 'lockOpen') {
-          presenceHeight = 100;
-          presenceTilt = shading.mapSlatAngleToPercent(0, device.invertTilt);
-        }
-      }
-
-      // Safety alarms always run, even if auto control is disabled for a device
-      const forceSafety = fireAlarmActive || windAlarmActive || contactOpen || rainTriggered || presenceTriggered;
-
-      if (!isAuto && !forceSafety) {
+      if (!result.isAuto && !result.forceSafety) {
         this.log.debug(`Device ${device.name} is in manual mode, skipping.`);
         continue;
       }
 
-      // 2. Resolve Area/Zone configuration
-      let area = null;
-      if (this.config.areas && this.config.areas.length > 0) {
-        area = this.config.areas.find(a => a.id === device.areaId) || this.config.areas.find(a => a.id === 'global') || this.config.areas[0];
-      }
-
-      const isDaytime = this.isItDaytime(area, now);
-
-      let targetHeight = 100; // default fully open
-      let targetTilt = 100;   // default fully open/horizontal
-      let shadingActive = false;
-
-      if (fireAlarmActive) {
-        // Fire -> safety open to clear escape routes
-        targetHeight = 100;
-        targetTilt = shading.mapSlatAngleToPercent(0, device.invertTilt); // horizontal/open
-        this.log.debug(`Device ${device.name}: FIRE ALARM -> raising to 100%`);
-      } else if (windAlarmActive) {
-        // Wind -> safety open to prevent physical damage
-        targetHeight = 100;
-        targetTilt = shading.mapSlatAngleToPercent(0, device.invertTilt); // horizontal/open
-        this.log.debug(`Device ${device.name}: WIND ALARM -> raising to 100%`);
-      } else if (contactOpen) {
-        // Window is open -> safety override (Aussperrschutz)
-        targetHeight = (device.contactOpenPos !== undefined && device.contactOpenPos !== '') ? parseInt(device.contactOpenPos, 10) : 100;
-        if (isNaN(targetHeight)) targetHeight = 100;
-        targetTilt = shading.mapSlatAngleToPercent(0, device.invertTilt); // horizontal/open
-        this.log.debug(`Device ${device.name}: window contact open -> moving to safety position (${targetHeight}%)`);
-      } else if (rainTriggered) {
-        targetHeight = rainHeight;
-        targetTilt = rainTilt;
-        this.log.debug(`Device ${device.name}: rain protection active -> executing action "${device.rainAction}" (Height: ${targetHeight}%)`);
-      } else if (presenceTriggered) {
-        targetHeight = presenceHeight;
-        targetTilt = presenceTilt;
-        this.log.debug(`Device ${device.name}: presence active (Away) -> executing action "${this.config.awayAction}" (Height: ${targetHeight}%)`);
-      } else if (frostProtectionActive) {
-        // Frost active, and no emergency safety -> block movement
-        this.log.debug(`Device ${device.name}: Frost protection warning -> movement blocked (keeping current position)`);
+      if (result.skipped) {
+        this.log.debug(`Device ${device.name}: ${result.reason}`);
         continue;
-      } else if (!isDaytime) {
-        // Nighttime -> Close completely
-        targetHeight = 0;
-        targetTilt = 0;
-        this.log.debug(`Device ${device.name}: Nighttime -> closing`);
-      } else {
-        // Daytime -> Calculate shading
-        const minElevation = (device.minElevation !== undefined && device.minElevation !== '') ? parseFloat(device.minElevation) : 5;
-        const elevationOk = sunPos.elevation >= minElevation;
-
-        const tolerance = (device.azimuthTolerance !== undefined && device.azimuthTolerance !== '') ? parseFloat(device.azimuthTolerance) : 90;
-        const diff = Math.abs(sunPos.azimuth - parseFloat(device.facadeAzimuth));
-        const normalizedDiff = diff > 180 ? 360 - diff : diff;
-        const azimuthOk = normalizedDiff <= tolerance;
-
-        const profileAngle = shading.calculateProfileAngle(sunPos.azimuth, sunPos.elevation, parseFloat(device.facadeAzimuth));
-
-        if (profileAngle !== null && globalShadingTriggered && elevationOk && azimuthOk) {
-          // Sun is on the facade and thresholds are met
-          shadingActive = true;
-          targetHeight = (device.shadingHeight !== undefined && device.shadingHeight !== '') ? parseInt(device.shadingHeight, 10) : 80;
-          if (isNaN(targetHeight)) targetHeight = 80;
-
-          if (device.type === 'venetian') {
-            const slatAngleDeg = shading.calculateSlatAngle(profileAngle, parseFloat(device.slatWidth) || 80, parseFloat(device.slatSpacing) || 72);
-            let rawTilt = shading.mapSlatAngleToPercent(slatAngleDeg, device.invertTilt);
-            const minTilt = (device.minTiltPercent !== undefined && device.minTiltPercent !== '') ? parseFloat(device.minTiltPercent) : 0;
-            const maxTilt = (device.maxTiltPercent !== undefined && device.maxTiltPercent !== '') ? parseFloat(device.maxTiltPercent) : 100;
-            targetTilt = Math.max(minTilt, Math.min(maxTilt, rawTilt));
-            this.log.debug(`Device ${device.name}: Shading active -> profile angle: ${profileAngle.toFixed(1)}°, slat angle: ${slatAngleDeg.toFixed(1)}° -> tilt target: ${targetTilt}% (clamped from ${rawTilt}%)`);
-          } else {
-            this.log.debug(`Device ${device.name}: Shading active -> target height: ${targetHeight}%`);
-          }
-        } else {
-          // Daytime, but no shading triggered
-          targetHeight = 100; // open
-          // Tilt for venetian when open should be horizontal (0° tilt)
-          targetTilt = shading.mapSlatAngleToPercent(0, device.invertTilt);
-          this.log.debug(`Device ${device.name}: Daytime, no shading -> opening`);
-        }
       }
 
-      // Apply mapping for inverted height (Shelly / standard config)
-      // Standard: 100% = open, 0% = closed.
-      // If device.invertHeight is true: 0% = open, 100% = closed.
-      let actualTargetHeight = targetHeight;
-      if (device.invertHeight) {
-        actualTargetHeight = 100 - targetHeight;
-      }
+      this.log.debug(`Device ${device.name}: ${result.reason}`);
 
-      // Set states in ioBroker
-      await this.setStateAsync(`devices.${cleanName}.shadingActive`, shadingActive, true);
+      await this.setStateAsync(`devices.${result.cleanName}.shadingActive`, result.shadingActive, true);
 
       // Write target position to actuator if changed
       if (device.stateHeight) {
         const currentPos = this.statesCache[device.stateHeight];
-        if (currentPos === undefined || Math.abs(currentPos - actualTargetHeight) > 1) {
-          this.log.info(`Setting height for ${device.name} (${device.stateHeight}) to ${actualTargetHeight}% (shading: ${shadingActive})`);
+        if (currentPos === undefined || isNaN(parseFloat(currentPos)) || Math.abs(parseFloat(currentPos) - result.actualTargetHeight) > 1) {
+          this.log.info(`Setting height for ${device.name} (${device.stateHeight}) to ${result.actualTargetHeight}% (shading: ${result.shadingActive})`);
           this.lastCommands[device.stateHeight] = Date.now();
-          this.targetValues[device.stateHeight] = actualTargetHeight;
-          await this.setForeignStateAsync(device.stateHeight, actualTargetHeight);
+          this.targetValues[device.stateHeight] = result.actualTargetHeight;
+          await this.setForeignStateAsync(device.stateHeight, result.actualTargetHeight);
         }
       }
 
       // Write target tilt to venetian actuator if changed
       if (device.type === 'venetian' && device.stateTilt) {
         const currentTilt = this.statesCache[device.stateTilt];
-        if (currentTilt === undefined || Math.abs(currentTilt - targetTilt) > 1) {
-          this.log.info(`Setting tilt for ${device.name} (${device.stateTilt}) to ${targetTilt}%`);
+        if (currentTilt === undefined || isNaN(parseFloat(currentTilt)) || Math.abs(parseFloat(currentTilt) - result.targetTilt) > 1) {
+          this.log.info(`Setting tilt for ${device.name} (${device.stateTilt}) to ${result.targetTilt}%`);
           this.lastCommands[device.stateTilt] = Date.now();
-          this.targetValues[device.stateTilt] = targetTilt;
-          await this.setForeignStateAsync(device.stateTilt, targetTilt);
+          this.targetValues[device.stateTilt] = result.targetTilt;
+          await this.setForeignStateAsync(device.stateTilt, result.targetTilt);
         }
       }
     }
@@ -589,7 +644,7 @@ class SunShadeControl extends utils.Adapter {
    */
   runCalculationDebounced() {
     if (this.recalcTimeout) {
-      clearTimeout(this.recalcTimeout);
+      this.clearTimeout(this.recalcTimeout);
     }
     this.recalcTimeout = this.setTimeout(() => {
       this.recalcTimeout = null;
@@ -606,13 +661,12 @@ class SunShadeControl extends utils.Adapter {
    */
   async onStateChange(id, state) {
     if (!state) {
-      // State was deleted
       delete this.statesCache[id];
       return;
     }
 
     this.log.debug(`State changed: ${id} = ${state.val} (ack: ${state.ack})`);
-    
+
     const oldVal = this.statesCache[id];
     this.statesCache[id] = state.val;
 
@@ -622,151 +676,138 @@ class SunShadeControl extends utils.Adapter {
       const cleanName = parts[3];
       const stateName = parts[4];
 
-      if (stateName === 'auto') {
-        if (state.val !== oldVal) {
-          this.log.info(`Auto mode for device ${cleanName} changed to: ${state.val}`);
-          if (state.val) {
-            // Reset manual override flag
-            await this.setStateAsync(`devices.${cleanName}.manualOverride`, false, true);
-          }
-          this.runCalculationDebounced();
+      if (stateName === 'auto' && state.val !== oldVal) {
+        this.log.info(`Auto mode for device ${cleanName} changed to: ${state.val}`);
+        if (state.val) {
+          await this.setStateAsync(`devices.${cleanName}.manualOverride`, false, true);
         }
+        this.runCalculationDebounced();
       }
-    } else {
-      // It's a foreign state (sensor, window contact, or actuator height/tilt)
-      let needsRecalc = false;
+      return;
+    }
 
-      // Global sensors trigger recalculation
-      if (id === this.config.tempSensorId || id === this.config.luxSensorId || 
-          id === this.config.fireSensorId || id === this.config.holidaySensorId || id === this.config.frostStateId ||
-          id === this.config.rainSensorId || id === this.config.presenceSensorId) {
-        if (state.val !== oldVal) {
+    // Foreign state (sensor, window contact, or actuator height/tilt)
+    let needsRecalc = false;
+
+    const globalSensorIds = [
+      this.config.tempSensorId,
+      this.config.luxSensorId,
+      this.config.fireSensorId,
+      this.config.holidaySensorId,
+      this.config.frostStateId,
+      this.config.rainSensorId,
+      this.config.presenceSensorId
+    ];
+    if (globalSensorIds.includes(id) && state.val !== oldVal) {
+      needsRecalc = true;
+    }
+
+    // Wind sensor triggers recalculation with hysteresis delay
+    if (this.config.windSensorId && id === this.config.windSensorId && state.val !== oldVal) {
+      const isAlarm = this.isWindAlarm(state.val);
+      if (isAlarm) {
+        if (this.windResetTimeout) {
+          this.clearTimeout(this.windResetTimeout);
+          this.windResetTimeout = null;
+        }
+        if (!this.windAlarmActive) {
+          this.windAlarmActive = true;
+          this.log.warn('Wind alarm active: wind speed/state exceeded threshold.');
+          needsRecalc = true;
+        }
+      } else if (this.windAlarmActive && !this.windResetTimeout) {
+        const delayMin = Math.max(0, this.parseNumber(this.config.windAlarmEndDelay, 5));
+        const delayMs = delayMin * 60 * 1000;
+        this.log.info(`Wind alarm cleared. Waiting ${delayMin} minutes hysteresis before clearing wind alarm.`);
+        this.windResetTimeout = this.setTimeout(async () => {
+          this.windResetTimeout = null;
+          this.windAlarmActive = false;
+          this.log.info('Wind hysteresis ended. Clearing wind alarm.');
+          try {
+            await this.runCalculation();
+          } catch (err) {
+            this.log.error(`Error in wind reset calculation: ${err.message}`);
+          }
+        }, delayMs);
+      }
+    }
+
+    // Check In-Bed states for recalculation
+    if (Array.isArray(this.config.areas)) {
+      for (const area of this.config.areas) {
+        if (area.inBedId && id === area.inBedId && state.val !== oldVal) {
+          this.log.info(`In-Bed state for zone ${area.name || area.id} changed to ${state.val}`);
           needsRecalc = true;
         }
       }
+    }
 
-      // Wind sensor triggers recalculation with hysteresis delay
-      if (id === this.config.windSensorId) {
-        if (state.val !== oldVal) {
-          const isAlarm = this.isWindAlarm(state.val);
-          if (isAlarm) {
-            if (this.windResetTimeout) {
-              this.clearTimeout(this.windResetTimeout);
-              this.windResetTimeout = null;
-            }
-            if (!this.windAlarmActive) {
-              this.windAlarmActive = true;
-              this.log.warn(`Wind alarm active: wind speed/state exceeded threshold.`);
-              needsRecalc = true;
-            }
-          } else {
-            // Alarm cleared, but apply hysteresis delay
-            if (this.windAlarmActive && !this.windResetTimeout) {
-              const delayMin = parseFloat(this.config.windAlarmEndDelay);
-              const delayMs = (!isNaN(delayMin) ? delayMin : 5) * 60 * 1000;
-              this.log.info(`Wind alarm cleared. Waiting ${!isNaN(delayMin) ? delayMin : 5} minutes hysteresis before clearing wind alarm.`);
-              this.windResetTimeout = this.setTimeout(async () => {
-                this.windResetTimeout = null;
-                this.windAlarmActive = false;
-                this.log.info(`Wind hysteresis ended. Clearing wind alarm.`);
-                await this.runCalculation();
-              }, delayMs);
-            }
+    // Check device-specific triggers
+    const devices = Array.isArray(this.config.devices) ? this.config.devices : [];
+    for (const device of devices) {
+      if (!device.name || !device.enabled) continue;
+      const cleanName = this.sanitizeDeviceName(device.name);
+
+      if (device.contactId && id === device.contactId && state.val !== oldVal) {
+        const contactOpen = this.isContactOpen(state.val);
+        const wasOpen = this.isContactOpen(oldVal);
+
+        this.log.info(`Window contact for ${device.name} changed to ${state.val}`);
+
+        if (contactOpen && !wasOpen) {
+          if (device.stateHeight) {
+            const currentHeight = this.statesCache[device.stateHeight];
+            this.preOpenStates[device.stateHeight] = currentHeight !== undefined ? currentHeight : 100;
           }
-        }
-      }
-
-      // Check In-Bed states for recalculation
-      if (this.config.areas && this.config.areas.length > 0) {
-        for (const area of this.config.areas) {
-          if (id === area.inBedId) {
-            if (state.val !== oldVal) {
-              this.log.info(`In-Bed state for zone ${area.name || area.id} changed to ${state.val}`);
-              needsRecalc = true;
-            }
+          if (device.type === 'venetian' && device.stateTilt) {
+            const currentTilt = this.statesCache[device.stateTilt];
+            this.preOpenStates[device.stateTilt] = currentTilt !== undefined ? currentTilt : 100;
           }
-        }
-      }
-
-      // Check device-specific triggers
-      for (const device of this.config.devices) {
-        if (!device.name || !device.enabled) continue;
-        const cleanName = device.name.replace(/[^a-zA-Z0-9_-]/g, '_');
-
-        if (id === device.contactId) {
-          if (state.val !== oldVal) {
-            const contactOpen = state.val === true || state.val === 'open' || state.val === 1 || state.val === '1';
-            const wasOpen = oldVal === true || oldVal === 'open' || oldVal === 1 || oldVal === '1';
-            
-            this.log.info(`Window contact for ${device.name} changed to ${state.val}`);
-            
-            // Capture or restore manual states on transitions
-            if (contactOpen && !wasOpen) {
-              // Capture pre-open state
-              if (device.stateHeight) {
-                const currentHeight = this.statesCache[device.stateHeight];
-                this.preOpenStates[device.stateHeight] = currentHeight !== undefined ? currentHeight : 100;
-              }
-              if (device.type === 'venetian' && device.stateTilt) {
-                const currentTilt = this.statesCache[device.stateTilt];
-                this.preOpenStates[device.stateTilt] = currentTilt !== undefined ? currentTilt : 100;
-              }
-            } else if (!contactOpen && wasOpen) {
-              // Contact closed. If device is in manual mode, restore captured state
-              const isAuto = this.statesCache[`${this.namespace}.devices.${cleanName}.auto`] !== false;
-              if (!isAuto) {
-                if (device.stateHeight) {
-                  const savedHeight = this.preOpenStates[device.stateHeight];
-                  if (savedHeight !== undefined) {
-                    this.log.info(`Window contact closed: Restoring height for manual device ${device.name} to ${savedHeight}%`);
-                    this.lastCommands[device.stateHeight] = Date.now();
-                    this.targetValues[device.stateHeight] = savedHeight;
-                    await this.setForeignStateAsync(device.stateHeight, savedHeight);
-                  }
-                }
-                if (device.type === 'venetian' && device.stateTilt) {
-                  const savedTilt = this.preOpenStates[device.stateTilt];
-                  if (savedTilt !== undefined) {
-                    this.log.info(`Window contact closed: Restoring tilt for manual device ${device.name} to ${savedTilt}%`);
-                    this.lastCommands[device.stateTilt] = Date.now();
-                    this.targetValues[device.stateTilt] = savedTilt;
-                    await this.setForeignStateAsync(device.stateTilt, savedTilt);
-                  }
-                }
-              }
-              // Clean up pre-open state
-              if (device.stateHeight) delete this.preOpenStates[device.stateHeight];
-              if (device.stateTilt) delete this.preOpenStates[device.stateTilt];
-            }
-
-            needsRecalc = true;
-          }
-        }
-
-        // Manual override detection
-        if (id === device.stateHeight || id === device.stateTilt) {
+        } else if (!contactOpen && wasOpen) {
           const isAuto = this.statesCache[`${this.namespace}.devices.${cleanName}.auto`] !== false;
-          if (isAuto) {
-            const lastCommandTime = this.lastCommands[id] || 0;
-            const timeDiff = Date.now() - lastCommandTime;
-
-            // If the actuator position changed significantly, and we didn't send a command in the last 15 seconds
-            const targetVal = this.targetValues[id];
-            if (targetVal !== undefined && Math.abs(state.val - targetVal) > 2) {
-              if (timeDiff > 15000) {
-                this.log.info(`Manual override detected for device ${device.name} via state ${id} (current: ${state.val}%, expected: ${targetVal}%). Disabling auto mode.`);
-                await this.setStateAsync(`devices.${cleanName}.manualOverride`, true, true);
-                await this.setStateAsync(`devices.${cleanName}.auto`, false, true);
-                this.statesCache[`${this.namespace}.devices.${cleanName}.auto`] = false;
-              }
+          if (!isAuto) {
+            if (device.stateHeight && this.preOpenStates[device.stateHeight] !== undefined) {
+              const savedHeight = this.preOpenStates[device.stateHeight];
+              this.log.info(`Window contact closed: Restoring height for manual device ${device.name} to ${savedHeight}%`);
+              this.lastCommands[device.stateHeight] = Date.now();
+              this.targetValues[device.stateHeight] = savedHeight;
+              await this.setForeignStateAsync(device.stateHeight, savedHeight);
             }
+            if (device.type === 'venetian' && device.stateTilt && this.preOpenStates[device.stateTilt] !== undefined) {
+              const savedTilt = this.preOpenStates[device.stateTilt];
+              this.log.info(`Window contact closed: Restoring tilt for manual device ${device.name} to ${savedTilt}%`);
+              this.lastCommands[device.stateTilt] = Date.now();
+              this.targetValues[device.stateTilt] = savedTilt;
+              await this.setForeignStateAsync(device.stateTilt, savedTilt);
+            }
+          }
+          if (device.stateHeight) delete this.preOpenStates[device.stateHeight];
+          if (device.stateTilt) delete this.preOpenStates[device.stateTilt];
+        }
+
+        needsRecalc = true;
+      }
+
+      // Manual override detection
+      if (id === device.stateHeight || id === device.stateTilt) {
+        const isAuto = this.statesCache[`${this.namespace}.devices.${cleanName}.auto`] !== false;
+        const currentNumeric = parseFloat(state.val);
+        const targetVal = this.targetValues[id];
+        if (isAuto && !isNaN(currentNumeric) && targetVal !== undefined && Math.abs(currentNumeric - targetVal) > 2) {
+          const lastCommandTime = this.lastCommands[id] || 0;
+          const timeDiff = Date.now() - lastCommandTime;
+          if (timeDiff > 15000) {
+            this.log.info(`Manual override detected for device ${device.name} via state ${id} (current: ${currentNumeric}%, expected: ${targetVal}%). Disabling auto mode.`);
+            await this.setStateAsync(`devices.${cleanName}.manualOverride`, true, true);
+            await this.setStateAsync(`devices.${cleanName}.auto`, false, true);
+            this.statesCache[`${this.namespace}.devices.${cleanName}.auto`] = false;
           }
         }
       }
+    }
 
-      if (needsRecalc) {
-        this.runCalculationDebounced();
-      }
+    if (needsRecalc) {
+      this.runCalculationDebounced();
     }
   }
 
@@ -777,12 +818,47 @@ class SunShadeControl extends utils.Adapter {
    * @returns {Date|null} Parsed Date object or null
    */
   parseTimeString(timeStr, referenceDate) {
-    if (!timeStr) return null;
+    if (!timeStr || typeof timeStr !== 'string') return null;
     const parts = timeStr.split(':');
     if (parts.length < 2) return null;
+    const hours = parseInt(parts[0], 10);
+    const minutes = parseInt(parts[1], 10);
+    if (isNaN(hours) || isNaN(minutes) || hours < 0 || hours > 23 || minutes < 0 || minutes > 59) {
+      return null;
+    }
     const d = new Date(referenceDate);
-    d.setHours(parseInt(parts[0], 10), parseInt(parts[1], 10), 0, 0);
+    d.setHours(hours, minutes, 0, 0);
     return d;
+  }
+
+  /**
+   * Computes a clamped solar boundary time (sunrise or sunset) with offset and min/max limits.
+   * @param {Date} now
+   * @param {'sunrise'|'sunset'} solarKey
+   * @param {any} offsetVal
+   * @param {string} minStr
+   * @param {string} maxStr
+   * @returns {Date | null}
+   */
+  calculateSolarBoundary(now, solarKey, offsetVal, minStr, maxStr) {
+    const times = SunCalc.getTimes(now, this.latitude, this.longitude);
+    if (!times || !times[solarKey] || isNaN(times[solarKey].getTime())) {
+      return null;
+    }
+    let result = new Date(times[solarKey]);
+    const offset = this.parseInteger(offsetVal, 0);
+    result.setMinutes(result.getMinutes() + offset);
+
+    const minDate = this.parseTimeString(minStr, now);
+    const maxDate = this.parseTimeString(maxStr, now);
+
+    if (minDate && result < minDate) {
+      result = minDate;
+    }
+    if (maxDate && result > maxDate) {
+      result = maxDate;
+    }
+    return result;
   }
 
   /**
@@ -793,95 +869,53 @@ class SunShadeControl extends utils.Adapter {
    */
   isItDaytime(area, now) {
     if (!area) {
-      // Fallback if no area is defined
       const hour = now.getHours();
       return hour >= 7 && hour < 21;
     }
 
-    // Determine weekend/holiday status
-    let isWeekend = now.getDay() === 0 || now.getDay() === 6; // 0 = Sunday, 6 = Saturday
+    let isWeekend = now.getDay() === 0 || now.getDay() === 6;
     if (!isWeekend && this.config.holidaySensorId) {
-      const holidayVal = this.statesCache[this.config.holidaySensorId];
-      const holidayActive = holidayVal === true || holidayVal === 'true' || holidayVal === 1 || holidayVal === '1';
+      const holidayActive = this.toBoolean(this.statesCache[this.config.holidaySensorId]);
       if (holidayActive && this.config.useWeekendOnHoliday) {
         this.log.debug(`Holiday mode active via ${this.config.holidaySensorId} -> applying weekend limits.`);
         isWeekend = true;
       }
     }
 
-    // 1. Calculate opening time
     let openTime = null;
     const openType = area.openType || 'sunrise';
-
     if (openType === 'sunrise') {
-      const SunCalc = require('suncalc');
-      const times = SunCalc.getTimes(now, this.latitude, this.longitude);
-      if (times && times.sunrise) {
-        // Base is sunrise
-        openTime = new Date(times.sunrise);
-        // Add offset (in minutes)
-        const offset = parseInt(area.sunriseOffset, 10) || 0;
-        openTime.setMinutes(openTime.getMinutes() + offset);
-
-        // Apply limits
-        const minStr = isWeekend ? area.minTimeWeekend : area.minTimeWorkdays;
-        const maxStr = isWeekend ? area.maxTimeWeekend : area.maxTimeWorkdays;
-
-        const minDate = this.parseTimeString(minStr, now);
-        const maxDate = this.parseTimeString(maxStr, now);
-
-        if (minDate && openTime < minDate) {
-          openTime = minDate;
-        }
-        if (maxDate && openTime > maxDate) {
-          openTime = maxDate;
-        }
-      }
+      openTime = this.calculateSolarBoundary(
+        now,
+        'sunrise',
+        area.sunriseOffset,
+        isWeekend ? area.minTimeWeekend : area.minTimeWorkdays,
+        isWeekend ? area.maxTimeWeekend : area.maxTimeWorkdays
+      );
     } else if (openType === 'fixed') {
       openTime = this.parseTimeString(area.fixedOpenTime || '07:00', now);
     }
 
-    // 2. Calculate closing time
     let closeTime = null;
     const closeType = area.closeType || 'sunset';
-
     if (closeType === 'sunset') {
-      const SunCalc = require('suncalc');
-      const times = SunCalc.getTimes(now, this.latitude, this.longitude);
-      if (times && times.sunset) {
-        // Base is sunset
-        closeTime = new Date(times.sunset);
-        // Add offset
-        const offset = parseInt(area.sunsetOffset, 10) || 0;
-        closeTime.setMinutes(closeTime.getMinutes() + offset);
-
-        // Apply limits
-        const minStr = isWeekend ? area.closeMinTimeWeekend : area.closeMinTimeWorkdays;
-        const maxStr = isWeekend ? area.closeMaxTimeWeekend : area.closeMaxTimeWorkdays;
-
-        const minDate = this.parseTimeString(minStr, now);
-        const maxDate = this.parseTimeString(maxStr, now);
-
-        if (minDate && closeTime < minDate) {
-          closeTime = minDate;
-        }
-        if (maxDate && closeTime > maxDate) {
-          closeTime = maxDate;
-        }
-      }
+      closeTime = this.calculateSolarBoundary(
+        now,
+        'sunset',
+        area.sunsetOffset,
+        isWeekend ? area.closeMinTimeWeekend : area.closeMinTimeWorkdays,
+        isWeekend ? area.closeMaxTimeWeekend : area.closeMaxTimeWorkdays
+      );
     } else if (closeType === 'fixed') {
       closeTime = this.parseTimeString(area.fixedCloseTime || '21:00', now);
     }
 
-    // If both times could be calculated
     if (openTime && closeTime) {
       this.log.debug(`Zone ${area.name || area.id} time check: openTime = ${openTime.toLocaleTimeString()}, closeTime = ${closeTime.toLocaleTimeString()}`);
-      
+
       const isTimeDaytime = now >= openTime && now < closeTime;
       if (isTimeDaytime && area.inBedId) {
-        // If it's daytime, check if person is still in bed (Spät-Aufsteher)
-        const inBedVal = this.statesCache[area.inBedId];
-        const inBedActive = inBedVal === true || inBedVal === 'true' || inBedVal === 1 || inBedVal === '1';
+        const inBedActive = this.toBoolean(this.statesCache[area.inBedId]);
         if (inBedActive) {
           this.log.debug(`Zone ${area.name || area.id}: Person still in bed -> delaying daytime opening (treating as night)`);
           return false;
@@ -890,21 +924,16 @@ class SunShadeControl extends utils.Adapter {
       return isTimeDaytime;
     }
 
-    // Default fallback if time calculations are disabled or failed
     if (openType === 'none' && closeType === 'none') {
-      return true; // assume daytime
+      return true;
     }
-    if (openType === 'none') {
-      // only close
-      if (closeTime) return now < closeTime;
+    if (openType === 'none' && closeTime) {
+      return now < closeTime;
     }
-    if (closeType === 'none') {
-      // only open
-      if (openTime) return now >= openTime;
+    if (closeType === 'none' && openTime) {
+      return now >= openTime;
     }
 
-    // fallback to solar elevation if anything else is missing
-    const SunCalc = require('suncalc');
     const sunPos = SunCalc.getPosition(now, this.latitude, this.longitude);
     return sunPos.altitude > 0;
   }
@@ -916,203 +945,93 @@ class SunShadeControl extends utils.Adapter {
    */
   getSimulationReport(now) {
     const sunPos = shading.calculateSunPosition(this.latitude, this.longitude, now);
-    
+    const globalState = this.evaluateGlobalState();
+
     let report = '=== BESCHATTUNGS-SIMULATION ===\n';
     report += `Datum/Uhrzeit: ${now.toLocaleString()}\n`;
     report += `Sonnenstand: Azimut ${sunPos.azimuth.toFixed(1)}°, Elevation ${sunPos.elevation.toFixed(1)}°\n\n`;
 
-    // 1. Global Safety & Triggers
-    let frostActive = false;
-    if (this.config.frostStateId) {
-      const frostVal = this.statesCache[this.config.frostStateId];
-      frostActive = frostVal === true || frostVal === 'true' || frostVal === 1 || frostVal === '1';
-    }
-    if (this.config.tempSensorId) {
-      const currentTemp = parseFloat(this.statesCache[this.config.tempSensorId]);
-      const threshold = parseFloat(this.config.frostTempThreshold) || 0;
-      if (!isNaN(currentTemp) && currentTemp <= threshold) {
-        frostActive = true;
-      }
-    }
-
-    let fireActive = false;
-    if (this.config.fireSensorId) {
-      const fireVal = this.statesCache[this.config.fireSensorId];
-      fireActive = fireVal === true || fireVal === 'true' || fireVal === 1 || fireVal === '1' || fireVal === 'fire' || fireVal === 'alarm';
-    }
-
-    let windActive = this.windAlarmActive;
-
-    let rainActive = false;
-    if (this.config.rainSensorId) {
-      const rainVal = this.statesCache[this.config.rainSensorId];
-      rainActive = rainVal === true || rainVal === 'true' || rainVal === 1 || rainVal === '1';
-    }
-
-    let present = true;
-    if (this.config.presenceSensorId) {
-      const presVal = this.statesCache[this.config.presenceSensorId];
-      present = presVal === true || presVal === 'true' || presVal === 1 || presVal === '1';
-    }
-
-    let tempConditionMet = true;
-    if (this.config.tempSensorId) {
-      const currentTemp = parseFloat(this.statesCache[this.config.tempSensorId]);
-      const threshold = parseFloat(this.config.tempThreshold) || 23;
-      if (!isNaN(currentTemp)) tempConditionMet = currentTemp >= threshold;
-    }
-
-    let luxConditionMet = true;
-    if (this.config.luxSensorId) {
-      const currentLux = parseFloat(this.statesCache[this.config.luxSensorId]);
-      const threshold = parseFloat(this.config.luxThreshold) || 20000;
-      if (!isNaN(currentLux)) luxConditionMet = currentLux >= threshold;
-    }
-
     report += '=== SENSOR-ZUSTÄNDE ===\n';
-    report += `• Feueralarm: ${fireActive ? 'AKTIV 🚨' : 'inaktiv'}\n`;
-    report += `• Windalarm: ${windActive ? 'AKTIV 💨' : 'inaktiv'}\n`;
-    report += `• Regen: ${rainActive ? 'AKTIV 🌧️' : 'inaktiv'}\n`;
-    report += `• Anwesenheit: ${present ? 'Anwesend' : 'ABWESEND 🚪'}\n`;
-    report += `• Frostschutz: ${frostActive ? 'AKTIV ❄️' : 'inaktiv'}\n`;
-    report += `• Hitzeschutz (Temperatur): ${tempConditionMet ? 'erfüllt' : 'nicht erfüllt'}\n`;
-    report += `• Hitzeschutz (Helligkeit): ${luxConditionMet ? 'erfüllt' : 'nicht erfüllt'}\n`;
+    report += `• Feueralarm: ${globalState.fireAlarmActive ? 'AKTIV 🚨' : 'inaktiv'}\n`;
+    report += `• Windalarm: ${globalState.windAlarmActive ? 'AKTIV 💨' : 'inaktiv'}\n`;
+    report += `• Regen: ${globalState.rainActive ? 'AKTIV 🌧️' : 'inaktiv'}\n`;
+    report += `• Anwesenheit: ${globalState.isPresent ? 'Anwesend' : 'ABWESEND 🚪'}\n`;
+    report += `• Frostschutz: ${globalState.frostProtectionActive ? 'AKTIV ❄️' : 'inaktiv'}\n`;
+    report += `• Hitzeschutz (Temperatur): ${globalState.tempConditionMet ? 'erfüllt' : 'nicht erfüllt'}\n`;
+    report += `• Hitzeschutz (Helligkeit): ${globalState.luxConditionMet ? 'erfüllt' : 'nicht erfüllt'}\n`;
     report += `• Beschattung global (gedämpft): ${this.globalShadingActive ? 'AKTIV ☀️' : 'inaktiv'}\n\n`;
 
     report += '=== SIMULIERTE GERÄTE-REAKTIONEN ===\n';
-    if (this.config.devices && this.config.devices.length > 0) {
-      for (const device of this.config.devices) {
-        if (!device.name || !device.enabled) continue;
-
-        const cleanName = device.name.replace(/[^a-zA-Z0-9_-]/g, '_');
-        const isAuto = this.statesCache[`${this.namespace}.devices.${cleanName}.auto`] !== false;
-        
-        report += `➔ ${device.name} (${device.type === 'venetian' ? 'Raffstore' : 'Rollade'}):\n`;
-        report += `   • Auto-Modus: ${isAuto ? 'AKTIV' : 'DEAKTIVIERT'}\n`;
-
-        // Aussperrschutz
-        let contactOpen = false;
-        if (device.contactId) {
-          const contactVal = this.statesCache[device.contactId];
-          contactOpen = contactVal === true || contactVal === 'open' || contactVal === 1 || contactVal === '1';
-        }
-
-        // Safety checking
-        let targetHeight = 100;
-        let targetTilt = 100;
-        let reason = 'Normaler Tagesbetrieb';
-
-        // Check Rain Action
-        let rainTriggered = false;
-        let rainHeight = 100;
-        let rainTilt = 0;
-        if (rainActive && device.rainAction && device.rainAction !== 'none') {
-          rainTriggered = true;
-          if (device.rainAction === 'open') {
-            rainHeight = 100;
-            rainTilt = shading.mapSlatAngleToPercent(0, device.invertTilt);
-          } else if (device.rainAction === 'close') {
-            rainHeight = 0;
-            rainTilt = 0;
-          }
-        }
-
-        // Check Presence Action
-        let presenceTriggered = false;
-        let presenceHeight = 100;
-        let presenceTilt = 0;
-        if (!present && this.config.awayAction && this.config.awayAction !== 'none') {
-          presenceTriggered = true;
-          if (this.config.awayAction === 'closeAll' || this.config.awayAction === 'lockClosed') {
-            presenceHeight = 0;
-            presenceTilt = 0;
-          } else if (this.config.awayAction === 'lockOpen') {
-            presenceHeight = 100;
-            presenceTilt = shading.mapSlatAngleToPercent(0, device.invertTilt);
-          }
-        }
-
-        let skipped = false;
-
-        if (fireActive) {
-          targetHeight = 100;
-          targetTilt = shading.mapSlatAngleToPercent(0, device.invertTilt);
-          reason = 'FEUERALARM (Auffahren)';
-        } else if (windActive) {
-          targetHeight = 100;
-          targetTilt = shading.mapSlatAngleToPercent(0, device.invertTilt);
-          reason = 'WINDALARM (Auffahren)';
-        } else if (contactOpen) {
-          targetHeight = parseInt(device.contactOpenPos) !== undefined ? parseInt(device.contactOpenPos) : 100;
-          targetTilt = shading.mapSlatAngleToPercent(0, device.invertTilt);
-          reason = 'Aussperrschutz (Fenster offen)';
-        } else if (rainTriggered) {
-          targetHeight = rainHeight;
-          targetTilt = rainTilt;
-          reason = `Regenschutz-Aktion "${device.rainAction}"`;
-        } else if (presenceTriggered) {
-          targetHeight = presenceHeight;
-          targetTilt = presenceTilt;
-          reason = `Abwesenheits-Aktion "${this.config.awayAction}"`;
-        } else if (frostActive) {
-          reason = 'Frostschutz active (Fahrt gesperrt)';
-          skipped = true;
-        } else {
-          // Resolve area
-          let area = null;
-          if (this.config.areas && this.config.areas.length > 0) {
-            area = this.config.areas.find(a => a.id === device.areaId) || this.config.areas.find(a => a.id === 'global') || this.config.areas[0];
-          }
-          const isDaytime = this.isItDaytime(area, now);
-
-          if (!isDaytime) {
-            targetHeight = 0;
-            targetTilt = 0;
-            reason = `Nachtbetrieb (Zone: ${area ? (area.name || area.id) : 'Global'})`;
-          } else {
-            // Daytime shading
-            const minElevation = typeof device.minElevation === 'number' ? device.minElevation : 5;
-            const elevationOk = sunPos.elevation >= minElevation;
-
-            const tolerance = typeof device.azimuthTolerance === 'number' ? device.azimuthTolerance : 90;
-            const diff = Math.abs(sunPos.azimuth - parseFloat(device.facadeAzimuth));
-            const normalizedDiff = diff > 180 ? 360 - diff : diff;
-            const azimuthOk = normalizedDiff <= tolerance;
-
-            const profileAngle = shading.calculateProfileAngle(sunPos.azimuth, sunPos.elevation, parseFloat(device.facadeAzimuth));
-
-            if (profileAngle !== null && this.globalShadingActive && elevationOk && azimuthOk) {
-              targetHeight = parseInt(device.shadingHeight) !== undefined ? parseInt(device.shadingHeight) : 80;
-              if (device.type === 'venetian') {
-                const slatAngleDeg = shading.calculateSlatAngle(profileAngle, parseFloat(device.slatWidth) || 80, parseFloat(device.slatSpacing) || 72);
-                let rawTilt = shading.mapSlatAngleToPercent(slatAngleDeg, device.invertTilt);
-                const minTilt = typeof device.minTiltPercent === 'number' ? device.minTiltPercent : 0;
-                const maxTilt = typeof device.maxTiltPercent === 'number' ? device.maxTiltPercent : 100;
-                targetTilt = Math.max(minTilt, Math.min(maxTilt, rawTilt));
-                reason = `Hitzeschutz AKTIV (Lamelle: ${slatAngleDeg.toFixed(1)}°, gedämpft: ${targetTilt}%)`;
-              } else {
-                reason = 'Hitzeschutz AKTIV';
-              }
-            } else {
-              targetHeight = 100;
-              targetTilt = shading.mapSlatAngleToPercent(0, device.invertTilt);
-              reason = `Tagbetrieb - Keine Beschattung (Höhe/Azimut/Gedämpft ok: ${elevationOk}/${azimuthOk}/${this.globalShadingActive})`;
-            }
-          }
-        }
-
-        if (skipped) {
-          report += `   • Status: Keine Fahrt (Grund: ${reason})\n`;
-        } else {
-          report += `   • Berechneter Zustand: Höhe ${targetHeight}%` + (device.type === 'venetian' ? `, Lamelle ${targetTilt}%\n` : '\n');
-          report += `   • Grund: ${reason}\n`;
-        }
-      }
-    } else {
+    const devices = Array.isArray(this.config.devices) ? this.config.devices : [];
+    if (devices.length === 0) {
       report += 'Keine Geräte konfiguriert.\n';
+      return report;
+    }
+
+    for (const device of devices) {
+      if (!device.name || !device.enabled) continue;
+
+      const result = this.evaluateDevice(device, sunPos, now, globalState);
+      report += `➔ ${device.name} (${device.type === 'venetian' ? 'Raffstore' : 'Rollade'}):\n`;
+      report += `   • Auto-Modus: ${result.isAuto ? 'AKTIV' : 'DEAKTIVIERT'}\n`;
+
+      if (!result.isAuto && !result.forceSafety) {
+        report += '   • Status: Keine Fahrt (Grund: Manueller Modus aktiv)\n';
+      } else if (result.skipped) {
+        report += `   • Status: Keine Fahrt (Grund: ${result.reason})\n`;
+      } else {
+        const heightInfo = device.invertHeight
+          ? `${result.targetHeight}% (Aktor: ${result.actualTargetHeight}%)`
+          : `${result.actualTargetHeight}%`;
+        report += `   • Berechneter Zustand: Höhe ${heightInfo}` + (device.type === 'venetian' ? `, Lamelle ${result.targetTilt}%\n` : '\n');
+        report += `   • Grund: ${result.reason}\n`;
+      }
     }
 
     return report;
+  }
+
+  /**
+   * Formats the live status overview for Admin dialog.
+   * @returns {string}
+   */
+  getDeviceStatusesReport() {
+    const globalState = this.evaluateGlobalState();
+
+    let response = '=== SYSTEM STATUS ===\n';
+    response += `Aktive Sonnenschutz-Steuerung: ${this.globalShadingActive ? 'JA' : 'NEIN'}\n`;
+    response += `Windalarm aktiv: ${globalState.windAlarmActive ? 'JA' : 'NEIN'}\n`;
+    response += `Regen aktiv: ${globalState.rainActive ? 'JA' : 'NEIN'}\n`;
+    response += `Anwesenheit aktiv: ${globalState.isPresent ? 'JA (Anwesend)' : 'NEIN (Abwesend)'}\n\n`;
+
+    response += '=== GERÄTEÜBERSICHT ===\n';
+    const devices = Array.isArray(this.config.devices) ? this.config.devices : [];
+    const namedDevices = devices.filter(d => d && d.name);
+
+    if (namedDevices.length === 0) {
+      response += 'Keine Geräte konfiguriert.\n';
+      return response;
+    }
+
+    for (const device of namedDevices) {
+      const cleanName = this.sanitizeDeviceName(device.name);
+      const autoActive = this.statesCache[`${this.namespace}.devices.${cleanName}.auto`] !== false;
+      const override = this.statesCache[`${this.namespace}.devices.${cleanName}.manualOverride`] === true;
+      const currentHeight = device.stateHeight && this.statesCache[device.stateHeight] !== undefined
+        ? `${this.statesCache[device.stateHeight]}%`
+        : 'N/A';
+      const currentTilt = device.type === 'venetian' && device.stateTilt && this.statesCache[device.stateTilt] !== undefined
+        ? `${this.statesCache[device.stateTilt]}%`
+        : 'N/A';
+
+      response += `➔ ${device.name} (${device.type === 'venetian' ? 'Raffstore' : 'Rollade'}):\n`;
+      response += `   • Aktiviert: ${device.enabled ? 'JA' : 'NEIN'}\n`;
+      response += `   • Modus: ${autoActive ? 'Automatisch' : 'Manuell'}\n`;
+      response += `   • Manueller Override: ${override ? 'JA' : 'NEIN'}\n`;
+      response += `   • Aktuelle Position: Höhe ${currentHeight}` + (device.type === 'venetian' ? `, Lamelle ${currentTilt}\n` : '\n');
+    }
+
+    return response;
   }
 
   /**
@@ -1120,67 +1039,30 @@ class SunShadeControl extends utils.Adapter {
    * @param {ioBroker.Message} obj
    */
   onMessage(obj) {
-    if (typeof obj === 'object' && obj.message) {
-      if (obj.command === 'getZones') {
-        let zones = [{ label: 'Global (global)', value: 'global' }];
-        if (obj.message && obj.message.areas && Array.isArray(obj.message.areas)) {
-          for (const area of obj.message.areas) {
-            if (area.id && area.id !== 'global') {
-              zones.push({
-                label: area.name ? `${area.name} (${area.id})` : area.id,
-                value: area.id
-              });
-            }
+    if (typeof obj !== 'object' || !obj) return;
+
+    if (obj.command === 'getZones') {
+      const zones = [{ label: 'Global (global)', value: 'global' }];
+      if (obj.message && Array.isArray(obj.message.areas)) {
+        for (const area of obj.message.areas) {
+          if (area && area.id && area.id !== 'global') {
+            zones.push({
+              label: area.name ? `${area.name} (${area.id})` : area.id,
+              value: area.id
+            });
           }
         }
-        if (obj.callback) {
-          this.sendTo(obj.from, obj.command, zones, obj.callback);
-        }
-      } else if (obj.command === 'getDeviceStatuses') {
-        let response = '=== SYSTEM STATUS ===\n';
-        response += `Aktive Sonnenschutz-Steuerung: ${this.globalShadingActive ? 'JA' : 'NEIN'}\n`;
-        response += `Windalarm aktiv: ${this.windAlarmActive ? 'JA' : 'NEIN'}\n`;
-        // Check Rain
-        let rainActive = false;
-        if (this.config.rainSensorId) {
-          const rainVal = this.statesCache[this.config.rainSensorId];
-          rainActive = rainVal === true || rainVal === 'true' || rainVal === 1 || rainVal === '1';
-        }
-        response += `Regen aktiv: ${rainActive ? 'JA' : 'NEIN'}\n`;
-        // Check Presence
-        let present = true;
-        if (this.config.presenceSensorId) {
-          const presVal = this.statesCache[this.config.presenceSensorId];
-          present = presVal === true || presVal === 'true' || presVal === 1 || presVal === '1';
-        }
-        response += `Anwesenheit aktiv: ${present ? 'JA (Anwesend)' : 'NEIN (Abwesend)'}\n\n`;
-
-        response += '=== GERÄTEÜBERSICHT ===\n';
-        if (this.config.devices && this.config.devices.length > 0) {
-          for (const device of this.config.devices) {
-            const cleanName = device.name.replace(/[^a-zA-Z0-9_-]/g, '_');
-            const autoActive = this.statesCache[`${this.namespace}.devices.${cleanName}.auto`] !== false;
-            const override = this.statesCache[`${this.namespace}.devices.${cleanName}.manualOverride`] === true;
-            const currentHeight = this.statesCache[device.stateHeight];
-            const currentTilt = device.type === 'venetian' ? this.statesCache[device.stateTilt] : 'N/A';
-
-            response += `➔ ${device.name} (${device.type === 'venetian' ? 'Raffstore' : 'Rollade'}):\n`;
-            response += `   • Modus: ${autoActive ? 'Automatisch' : 'Manuell'}\n`;
-            response += `   • Manueller Override: ${override ? 'JA' : 'NEIN'}\n`;
-            response += `   • Position: Höhe ${currentHeight}%` + (device.type === 'venetian' ? `, Lamelle ${currentTilt}%\n` : '\n');
-          }
-        } else {
-          response += 'Keine Geräte konfiguriert.\n';
-        }
-        
-        if (obj.callback) {
-          this.sendTo(obj.from, obj.command, { result: response }, obj.callback);
-        }
-      } else if (obj.command === 'runSimulation') {
-        const report = this.getSimulationReport(new Date());
-        if (obj.callback) {
-          this.sendTo(obj.from, obj.command, { result: report }, obj.callback);
-        }
+      }
+      if (obj.callback) {
+        this.sendTo(obj.from, obj.command, zones, obj.callback);
+      }
+    } else if (obj.command === 'getDeviceStatuses') {
+      if (obj.callback) {
+        this.sendTo(obj.from, obj.command, { result: this.getDeviceStatusesReport() }, obj.callback);
+      }
+    } else if (obj.command === 'runSimulation') {
+      if (obj.callback) {
+        this.sendTo(obj.from, obj.command, { result: this.getSimulationReport(new Date()) }, obj.callback);
       }
     }
   }
@@ -1193,13 +1075,17 @@ class SunShadeControl extends utils.Adapter {
     try {
       if (this.updateInterval) {
         this.clearInterval(this.updateInterval);
+        this.updateInterval = null;
       }
       if (this.recalcTimeout) {
         this.clearTimeout(this.recalcTimeout);
+        this.recalcTimeout = null;
       }
       if (this.windResetTimeout) {
         this.clearTimeout(this.windResetTimeout);
+        this.windResetTimeout = null;
       }
+      this.setState('info.connection', false, true);
       this.log.info('Sun Shade Control adapter stopped.');
       callback();
     } catch (e) {

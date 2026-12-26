@@ -1,7 +1,7 @@
 {
   "common": {
     "name": "sun-shade-control",
-    "version": "0.1.2",
+    "version": "0.1.3",
     "title": "Sun Shade Control (Bengel.Bytes)",
     "titleLang": {
       "en": "Sun Shade Control (Bengel.Bytes)",
@@ -19,7 +19,7 @@
     "desc": {
       "en": "Sun position based shading and venetian blind slat tracking control",
       "de": "Sonnenstandsabhängige Rolladen- und Raffstoresteuerung mit Lamellennachführung",
-      "ru": "Управление шторами и жалюзи в зависимости od положения солнца",
+      "ru": "Управление шторами и жалюзи в зависимости от положения солнца",
       "pt": "Controle de persianas e venezianas baseado na posição solar",
       "nl": "Zonwering en lamellen aansturing op basis van zonnestand",
       "fr": "Contrôle des volets et des brise-soleil orientables selon la position du soleil",
@@ -27,7 +27,7 @@
       "es": "Control de persianas y venecianas basado en la posición solar",
       "pl": "Sterowanie roletami i żaluzjami w zależności od pozycji słońca",
       "uk": "Керування ролетами та жалюзі на основі положення сонця",
-      "zh-cn": "基于太阳位置的卷帘 und百叶窗控制"
+      "zh-cn": "基于太阳位置的卷帘和百叶窗控制"
     },
     "platform": "Javascript/Node.js",
     "mode": "daemon",
