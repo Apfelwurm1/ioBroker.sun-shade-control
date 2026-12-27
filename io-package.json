@@ -1,7 +1,7 @@
 {
   "common": {
     "name": "sun-shade-control",
-    "version": "0.1.3",
+    "version": "0.1.4",
     "title": "Sun Shade Control (Bengel.Bytes)",
     "titleLang": {
       "en": "Sun Shade Control (Bengel.Bytes)",
@@ -33,7 +33,7 @@
     "mode": "daemon",
     "icon": "sun-shade-control.png",
     "enabled": true,
-    "extIcon": "https://raw.githubusercontent.com/markus/ioBroker.sun-shade-control/main/admin/sun-shade-control.png",
+    "extIcon": "https://raw.githubusercontent.com/Apfelwurm1/ioBroker.sun-shade-control/main/admin/sun-shade-control.png",
     "type": "climate-control",
     "keywords": [
       "shading",
@@ -55,6 +55,20 @@
     ],
     "adminUI": {
       "config": "json"
+    },
+    "news": {
+      "0.1.4": {
+        "en": "Fix invertTilt on close/night/rain/away, frost protection priority over away/rain, wind reset threshold hysteresis, manual override auto-reset & resetAllAuto button, optional per-device lux sensor, schedule display in status/simulation, package metadata & icon.",
+        "de": "invertTilt-Fix beim Schließen/Nacht/Regen/Abwesenheit, Frostschutz blockiert Abwesenheits-/Regenfahrten, Wind-Rücksetzschwelle (Hysterese), Auto-Reset für manuellen Override & Button 'Alle auf Automatik', optionaler Lux-Sensor pro Gerät, Zonen-Zeitplan in Status/Simulation, Metadaten & Icon."
+      },
+      "0.1.3": {
+        "en": "Fix falsy-0 and NaN bugs, unify simulation & runtime logic, add geometry guards and edge-case tests.",
+        "de": "Falsy-0- und NaN-Bugs behoben, Simulations- und Laufzeitlogik vereinheitlicht, Geometrie-Validierung und Edge-Case-Tests ergänzt."
+      },
+      "0.1.2": {
+        "en": "Global default zone, min elevation, azimuth tolerance, slat clamping, rain/presence protection, wind reset delay, status & simulation dialogs.",
+        "de": "Globale Standardzone, Mindest-Elevation, Azimut-Toleranz, Lamellen-Begrenzung, Regen-/Abwesenheitsschutz, Wind-Rücksetzverzögerung, Status- & Simulationsdialog."
+      }
     }
   },
   "native": {
@@ -67,6 +81,7 @@
     "luxThreshold": 20000,
     "windSensorId": "",
     "windThreshold": 15,
+    "windResetThreshold": "",
     "fireSensorId": "",
     "areas": [
       {
@@ -99,6 +114,8 @@
     "presenceSensorId": "",
     "awayAction": "none",
     "windAlarmEndDelay": 5,
+    "autoResetMinutes": 0,
+    "autoResetAtNight": false,
     "devices": []
   },
   "instanceObjects": [

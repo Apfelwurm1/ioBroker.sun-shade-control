@@ -166,16 +166,23 @@
         "windSensorId": {
           "type": "objectId",
           "label": "Wind Sensor State ID",
-          "sm": 8,
+          "sm": 12,
           "default": ""
         },
         "windThreshold": {
           "type": "number",
-          "label": "Wind Speed Threshold (Alarm active above)",
+          "label": "Wind Speed Threshold (Alarm active at/above)",
           "sm": 4,
           "min": 0,
           "max": 100,
           "default": 15
+        },
+        "windResetThreshold": {
+          "type": "number",
+          "label": "Wind Reset Threshold (optional hysteresis)",
+          "sm": 4,
+          "min": 0,
+          "max": 100
         },
         "windAlarmEndDelay": {
           "type": "number",
@@ -215,6 +222,25 @@
             "color": "gray"
           }
         },
+        "headerAutoReset": {
+          "type": "header",
+          "size": 4,
+          "text": "Manual Override Auto-Reset"
+        },
+        "autoResetMinutes": {
+          "type": "number",
+          "label": "Auto-Reset Override after (minutes, 0 = disabled)",
+          "sm": 6,
+          "min": 0,
+          "max": 1440,
+          "default": 0
+        },
+        "autoResetAtNight": {
+          "type": "checkbox",
+          "label": "Reset manual override at night transition",
+          "sm": 6,
+          "default": false
+        },
         "headerSimulation": {
           "type": "header",
           "size": 4,
@@ -224,13 +250,19 @@
           "type": "sendTo",
           "label": "Show Device Statuses",
           "command": "getDeviceStatuses",
-          "sm": 6
+          "sm": 4
         },
         "btnSimulation": {
           "type": "sendTo",
           "label": "Run Shading Simulation",
           "command": "runSimulation",
-          "sm": 6
+          "sm": 4
+        },
+        "btnResetAuto": {
+          "type": "sendTo",
+          "label": "Reset All Devices to Auto",
+          "command": "resetAllAuto",
+          "sm": 4
         }
       }
     },
@@ -552,6 +584,21 @@
               "default": 80,
               "min": 0,
               "max": 100
+            },
+            {
+              "type": "objectId",
+              "attr": "luxSensorId",
+              "title": "Device Lux Sensor (Optional)",
+              "width": "200px"
+            },
+            {
+              "type": "number",
+              "attr": "luxThreshold",
+              "title": "Device Lux Threshold",
+              "width": "120px",
+              "min": 0,
+              "max": 100000,
+              "hidden": "!data.luxSensorId"
             },
             {
               "type": "objectId",

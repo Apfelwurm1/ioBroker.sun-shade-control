@@ -38,6 +38,8 @@ class SunShadeControl extends utils.Adapter {
     this.firstRunDone = false;
     this.windAlarmActive = false;
     this.windResetTimeout = null;
+    this.manualOverrideTime = {};
+    this.lastAreaDaytime = {};
   }
 
   /**
@@ -103,6 +105,35 @@ class SunShadeControl extends utils.Adapter {
     if (!isNaN(windSpeed)) {
       const threshold = this.parseNumber(this.config.windThreshold, 15);
       return windSpeed >= threshold;
+    }
+    return false;
+  }
+
+  /**
+   * Helper to check if the wind sensor value allows clearing an active wind alarm.
+   * Supports an optional windResetThreshold for hysteresis.
+   * @param {any} windVal
+   * @returns {boolean}
+   */
+  shouldClearWindAlarm(windVal) {
+    if (windVal === undefined || windVal === null) return false;
+    if (typeof windVal === 'boolean') {
+      return !windVal;
+    }
+    if (typeof windVal === 'string' && (windVal === 'true' || windVal === '1')) {
+      return false;
+    }
+    if (typeof windVal === 'string' && (windVal === 'false' || windVal === '0')) {
+      return true;
+    }
+    const windSpeed = parseFloat(windVal);
+    if (!isNaN(windSpeed)) {
+      const alarmThreshold = this.parseNumber(this.config.windThreshold, 15);
+      if (this.config.windResetThreshold !== undefined && this.config.windResetThreshold !== null && this.config.windResetThreshold !== '') {
+        const resetThreshold = this.parseNumber(this.config.windResetThreshold, alarmThreshold);
+        return windSpeed <= resetThreshold;
+      }
+      return windSpeed < alarmThreshold;
     }
     return false;
   }
@@ -241,65 +272,73 @@ class SunShadeControl extends utils.Adapter {
       ? this.isContactOpen(this.statesCache[device.contactId])
       : false;
 
+    const openTilt = shading.mapSlatAngleToPercent(0, device.invertTilt);
+    const closedTilt = shading.mapSlatAngleToPercent(90, device.invertTilt);
+
     const {
       frostProtectionActive,
       fireAlarmActive,
       windAlarmActive,
       rainActive,
-      isPresent
+      isPresent,
+      tempConditionMet
     } = globalState;
 
     // Check Rain Action
     let rainTriggered = false;
     let rainHeight = 100;
-    let rainTilt = 0;
+    let rainTilt = openTilt;
     if (rainActive && device.rainAction && device.rainAction !== 'none') {
       rainTriggered = true;
       if (device.rainAction === 'open') {
         rainHeight = 100;
-        rainTilt = shading.mapSlatAngleToPercent(0, device.invertTilt);
+        rainTilt = openTilt;
       } else if (device.rainAction === 'close') {
         rainHeight = 0;
-        rainTilt = 0;
+        rainTilt = closedTilt;
       }
     }
 
     // Check Presence / Away Action
     let presenceTriggered = false;
     let presenceHeight = 100;
-    let presenceTilt = 0;
+    let presenceTilt = openTilt;
     if (!isPresent && this.config.awayAction && this.config.awayAction !== 'none') {
       presenceTriggered = true;
       if (this.config.awayAction === 'closeAll' || this.config.awayAction === 'lockClosed') {
         presenceHeight = 0;
-        presenceTilt = 0;
+        presenceTilt = closedTilt;
       } else if (this.config.awayAction === 'lockOpen') {
         presenceHeight = 100;
-        presenceTilt = shading.mapSlatAngleToPercent(0, device.invertTilt);
+        presenceTilt = openTilt;
       }
     }
 
-    const forceSafety = fireAlarmActive || windAlarmActive || contactOpen || rainTriggered || presenceTriggered;
+    const forceSafety = fireAlarmActive || windAlarmActive || contactOpen || (!frostProtectionActive && (rainTriggered || presenceTriggered));
     const area = this.resolveArea(device);
+    const schedule = this.getAreaSchedule(area, now);
 
     let targetHeight = 100;
-    let targetTilt = shading.mapSlatAngleToPercent(0, device.invertTilt);
+    let targetTilt = openTilt;
     let shadingActive = false;
     let skipped = false;
     let reason = 'Normaler Tagesbetrieb';
 
     if (fireAlarmActive) {
       targetHeight = 100;
-      targetTilt = shading.mapSlatAngleToPercent(0, device.invertTilt);
+      targetTilt = openTilt;
       reason = 'FEUERALARM (Auffahren)';
     } else if (windAlarmActive) {
       targetHeight = 100;
-      targetTilt = shading.mapSlatAngleToPercent(0, device.invertTilt);
+      targetTilt = openTilt;
       reason = 'WINDALARM (Auffahren)';
     } else if (contactOpen) {
       targetHeight = this.parseInteger(device.contactOpenPos, 100);
-      targetTilt = shading.mapSlatAngleToPercent(0, device.invertTilt);
+      targetTilt = openTilt;
       reason = `Aussperrschutz (Fenster offen, Position ${targetHeight}%)`;
+    } else if (frostProtectionActive) {
+      skipped = true;
+      reason = 'Frostschutz aktiv (Fahrt gesperrt)';
     } else if (rainTriggered) {
       targetHeight = rainHeight;
       targetTilt = rainTilt;
@@ -308,12 +347,9 @@ class SunShadeControl extends utils.Adapter {
       targetHeight = presenceHeight;
       targetTilt = presenceTilt;
       reason = `Abwesenheits-Aktion "${this.config.awayAction}"`;
-    } else if (frostProtectionActive) {
-      skipped = true;
-      reason = 'Frostschutz aktiv (Fahrt gesperrt)';
-    } else if (!this.isItDaytime(area, now)) {
+    } else if (!schedule.isDaytime) {
       targetHeight = 0;
-      targetTilt = 0;
+      targetTilt = closedTilt;
       reason = `Nachtbetrieb (Zone: ${area ? (area.name || area.id) : 'Global'})`;
     } else {
       const minElevation = this.parseNumber(device.minElevation, 5);
@@ -325,9 +361,18 @@ class SunShadeControl extends utils.Adapter {
       const normalizedDiff = diff > 180 ? 360 - diff : diff;
       const azimuthOk = normalizedDiff <= tolerance;
 
+      // Optional per-device lux sensor override
+      let shadingAllowed = this.globalShadingActive;
+      if (device.luxSensorId) {
+        const devLux = parseFloat(this.statesCache[device.luxSensorId]);
+        const devLuxThreshold = this.parseNumber(device.luxThreshold, this.parseNumber(this.config.luxThreshold, 20000));
+        const devLuxOk = isNaN(devLux) ? true : devLux >= devLuxThreshold;
+        shadingAllowed = tempConditionMet && devLuxOk;
+      }
+
       const profileAngle = shading.calculateProfileAngle(sunPos.azimuth, sunPos.elevation, facadeAzimuth);
 
-      if (profileAngle !== null && this.globalShadingActive && elevationOk && azimuthOk) {
+      if (profileAngle !== null && shadingAllowed && elevationOk && azimuthOk) {
         shadingActive = true;
         targetHeight = this.parseInteger(device.shadingHeight, 80);
 
@@ -347,8 +392,8 @@ class SunShadeControl extends utils.Adapter {
         }
       } else {
         targetHeight = 100;
-        targetTilt = shading.mapSlatAngleToPercent(0, device.invertTilt);
-        reason = `Tagbetrieb - Keine Beschattung (Elevation/Azimut/Global ok: ${elevationOk}/${azimuthOk}/${this.globalShadingActive})`;
+        targetTilt = openTilt;
+        reason = `Tagbetrieb - Keine Beschattung (Elevation/Azimut/Trigger ok: ${elevationOk}/${azimuthOk}/${shadingAllowed})`;
       }
     }
 
@@ -360,6 +405,7 @@ class SunShadeControl extends utils.Adapter {
       contactOpen,
       forceSafety,
       area,
+      schedule,
       targetHeight,
       actualTargetHeight,
       targetTilt,
@@ -538,6 +584,10 @@ class SunShadeControl extends utils.Adapter {
           this.statesCache[device.contactId] = contactState.val;
         }
       }
+
+      if (device.luxSensorId) {
+        await this.subscribeSensor(device.luxSensorId, `device lux sensor for ${device.name}`);
+      }
     }
   }
 
@@ -595,11 +645,43 @@ class SunShadeControl extends utils.Adapter {
       }
     }
 
+    const autoResetMinutes = Math.max(0, this.parseNumber(this.config.autoResetMinutes, 0));
+    const autoResetAtNight = this.config.autoResetAtNight === true;
     const devices = Array.isArray(this.config.devices) ? this.config.devices : [];
+    const seenAreaDaytime = {};
+
     for (const device of devices) {
       if (!device.name || !device.enabled) continue;
 
-      const result = this.evaluateDevice(device, sunPos, now, globalState);
+      let result = this.evaluateDevice(device, sunPos, now, globalState);
+      const areaKey = result.area ? (result.area.id || result.area.name || 'global') : 'global';
+      const wasDaytime = this.lastAreaDaytime[areaKey];
+      seenAreaDaytime[areaKey] = result.schedule.isDaytime;
+
+      if (!result.isAuto) {
+        let shouldReset = false;
+        let resetReason = '';
+
+        if (autoResetAtNight && wasDaytime === true && result.schedule.isDaytime === false) {
+          shouldReset = true;
+          resetReason = 'Nachtübergang (autoResetAtNight)';
+        } else if (autoResetMinutes > 0) {
+          const overrideSince = this.manualOverrideTime[result.cleanName];
+          if (overrideSince && (now.getTime() - overrideSince) >= autoResetMinutes * 60000) {
+            shouldReset = true;
+            resetReason = `Zeitablauf (${autoResetMinutes} Min.)`;
+          }
+        }
+
+        if (shouldReset) {
+          this.log.info(`Auto-resetting device ${device.name} back to automatic mode: ${resetReason}`);
+          await this.setStateAsync(`devices.${result.cleanName}.auto`, true, true);
+          await this.setStateAsync(`devices.${result.cleanName}.manualOverride`, false, true);
+          this.statesCache[`${this.namespace}.devices.${result.cleanName}.auto`] = true;
+          delete this.manualOverrideTime[result.cleanName];
+          result = this.evaluateDevice(device, sunPos, now, globalState);
+        }
+      }
 
       if (!result.isAuto && !result.forceSafety) {
         this.log.debug(`Device ${device.name} is in manual mode, skipping.`);
@@ -636,6 +718,10 @@ class SunShadeControl extends utils.Adapter {
           await this.setForeignStateAsync(device.stateTilt, result.targetTilt);
         }
       }
+    }
+
+    for (const [key, isDay] of Object.entries(seenAreaDaytime)) {
+      this.lastAreaDaytime[key] = isDay;
     }
   }
 
@@ -679,7 +765,10 @@ class SunShadeControl extends utils.Adapter {
       if (stateName === 'auto' && state.val !== oldVal) {
         this.log.info(`Auto mode for device ${cleanName} changed to: ${state.val}`);
         if (state.val) {
+          delete this.manualOverrideTime[cleanName];
           await this.setStateAsync(`devices.${cleanName}.manualOverride`, false, true);
+        } else {
+          this.manualOverrideTime[cleanName] = Date.now();
         }
         this.runCalculationDebounced();
       }
@@ -715,7 +804,7 @@ class SunShadeControl extends utils.Adapter {
           this.log.warn('Wind alarm active: wind speed/state exceeded threshold.');
           needsRecalc = true;
         }
-      } else if (this.windAlarmActive && !this.windResetTimeout) {
+      } else if (this.windAlarmActive && this.shouldClearWindAlarm(state.val) && !this.windResetTimeout) {
         const delayMin = Math.max(0, this.parseNumber(this.config.windAlarmEndDelay, 5));
         const delayMs = delayMin * 60 * 1000;
         this.log.info(`Wind alarm cleared. Waiting ${delayMin} minutes hysteresis before clearing wind alarm.`);
@@ -747,6 +836,10 @@ class SunShadeControl extends utils.Adapter {
     for (const device of devices) {
       if (!device.name || !device.enabled) continue;
       const cleanName = this.sanitizeDeviceName(device.name);
+
+      if (device.luxSensorId && id === device.luxSensorId && state.val !== oldVal) {
+        needsRecalc = true;
+      }
 
       if (device.contactId && id === device.contactId && state.val !== oldVal) {
         const contactOpen = this.isContactOpen(state.val);
@@ -797,10 +890,11 @@ class SunShadeControl extends utils.Adapter {
           const lastCommandTime = this.lastCommands[id] || 0;
           const timeDiff = Date.now() - lastCommandTime;
           if (timeDiff > 15000) {
-            this.log.info(`Manual override detected for device ${device.name} via state ${id} (current: ${currentNumeric}%, expected: ${targetVal}%). Disabling auto mode.`);
-            await this.setStateAsync(`devices.${cleanName}.manualOverride`, true, true);
-            await this.setStateAsync(`devices.${cleanName}.auto`, false, true);
-            this.statesCache[`${this.namespace}.devices.${cleanName}.auto`] = false;
+                this.log.info(`Manual override detected for device ${device.name} via state ${id} (current: ${currentNumeric}%, expected: ${targetVal}%). Disabling auto mode.`);
+                this.manualOverrideTime[cleanName] = Date.now();
+                await this.setStateAsync(`devices.${cleanName}.manualOverride`, true, true);
+                await this.setStateAsync(`devices.${cleanName}.auto`, false, true);
+                this.statesCache[`${this.namespace}.devices.${cleanName}.auto`] = false;
           }
         }
       }
@@ -862,15 +956,35 @@ class SunShadeControl extends utils.Adapter {
   }
 
   /**
-   * Determines if a given date is daytime based on the config for a specific area/zone.
+   * Formats a Date into HH:MM string or 'N/A'.
+   * @param {Date | null} d
+   * @returns {string}
+   */
+  formatTimeHHMM(d) {
+    if (!d || isNaN(d.getTime())) return 'N/A';
+    return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+  }
+
+  /**
+   * Computes schedule details (isDaytime, openTime, closeTime) for an area.
    * @param {object|null|undefined} area - Configured Area object
    * @param {Date} now - Current time
-   * @returns {boolean} True if it is daytime
+   * @returns {{isDaytime: boolean, isWeekend: boolean, openTime: Date|null, closeTime: Date|null, inBedActive: boolean}}
    */
-  isItDaytime(area, now) {
+  getAreaSchedule(area, now) {
     if (!area) {
       const hour = now.getHours();
-      return hour >= 7 && hour < 21;
+      const openTime = new Date(now);
+      openTime.setHours(7, 0, 0, 0);
+      const closeTime = new Date(now);
+      closeTime.setHours(21, 0, 0, 0);
+      return {
+        isDaytime: hour >= 7 && hour < 21,
+        isWeekend: now.getDay() === 0 || now.getDay() === 6,
+        openTime,
+        closeTime,
+        inBedActive: false
+      };
     }
 
     let isWeekend = now.getDay() === 0 || now.getDay() === 6;
@@ -910,32 +1024,51 @@ class SunShadeControl extends utils.Adapter {
       closeTime = this.parseTimeString(area.fixedCloseTime || '21:00', now);
     }
 
+    let inBedActive = false;
+    let isDaytime = false;
+
     if (openTime && closeTime) {
       this.log.debug(`Zone ${area.name || area.id} time check: openTime = ${openTime.toLocaleTimeString()}, closeTime = ${closeTime.toLocaleTimeString()}`);
-
       const isTimeDaytime = now >= openTime && now < closeTime;
       if (isTimeDaytime && area.inBedId) {
-        const inBedActive = this.toBoolean(this.statesCache[area.inBedId]);
+        inBedActive = this.toBoolean(this.statesCache[area.inBedId]);
         if (inBedActive) {
           this.log.debug(`Zone ${area.name || area.id}: Person still in bed -> delaying daytime opening (treating as night)`);
-          return false;
+          isDaytime = false;
+        } else {
+          isDaytime = true;
         }
+      } else {
+        isDaytime = isTimeDaytime;
       }
-      return isTimeDaytime;
+    } else if (openType === 'none' && closeType === 'none') {
+      isDaytime = true;
+    } else if (openType === 'none' && closeTime) {
+      isDaytime = now < closeTime;
+    } else if (closeType === 'none' && openTime) {
+      isDaytime = now >= openTime;
+    } else {
+      const sunPos = SunCalc.getPosition(now, this.latitude, this.longitude);
+      isDaytime = sunPos.altitude > 0;
     }
 
-    if (openType === 'none' && closeType === 'none') {
-      return true;
-    }
-    if (openType === 'none' && closeTime) {
-      return now < closeTime;
-    }
-    if (closeType === 'none' && openTime) {
-      return now >= openTime;
-    }
+    return {
+      isDaytime,
+      isWeekend,
+      openTime,
+      closeTime,
+      inBedActive
+    };
+  }
 
-    const sunPos = SunCalc.getPosition(now, this.latitude, this.longitude);
-    return sunPos.altitude > 0;
+  /**
+   * Determines if a given date is daytime based on the config for a specific area/zone.
+   * @param {object|null|undefined} area - Configured Area object
+   * @param {Date} now - Current time
+   * @returns {boolean} True if it is daytime
+   */
+  isItDaytime(area, now) {
+    return this.getAreaSchedule(area, now).isDaytime;
   }
 
   /**
@@ -972,7 +1105,10 @@ class SunShadeControl extends utils.Adapter {
       if (!device.name || !device.enabled) continue;
 
       const result = this.evaluateDevice(device, sunPos, now, globalState);
+      const areaLabel = result.area ? (result.area.name || result.area.id) : 'Global';
+      const timeRange = `${this.formatTimeHHMM(result.schedule.openTime)}–${this.formatTimeHHMM(result.schedule.closeTime)}`;
       report += `➔ ${device.name} (${device.type === 'venetian' ? 'Raffstore' : 'Rollade'}):\n`;
+      report += `   • Zone: ${areaLabel} (${timeRange}, ${result.schedule.isDaytime ? 'Tag' : 'Nacht'})\n`;
       report += `   • Auto-Modus: ${result.isAuto ? 'AKTIV' : 'DEAKTIVIERT'}\n`;
 
       if (!result.isAuto && !result.forceSafety) {
@@ -1013,8 +1149,13 @@ class SunShadeControl extends utils.Adapter {
       return response;
     }
 
+    const now = new Date();
     for (const device of namedDevices) {
       const cleanName = this.sanitizeDeviceName(device.name);
+      const area = this.resolveArea(device);
+      const schedule = this.getAreaSchedule(area, now);
+      const areaLabel = area ? (area.name || area.id) : 'Global';
+      const timeRange = `${this.formatTimeHHMM(schedule.openTime)}–${this.formatTimeHHMM(schedule.closeTime)}`;
       const autoActive = this.statesCache[`${this.namespace}.devices.${cleanName}.auto`] !== false;
       const override = this.statesCache[`${this.namespace}.devices.${cleanName}.manualOverride`] === true;
       const currentHeight = device.stateHeight && this.statesCache[device.stateHeight] !== undefined
@@ -1026,12 +1167,35 @@ class SunShadeControl extends utils.Adapter {
 
       response += `➔ ${device.name} (${device.type === 'venetian' ? 'Raffstore' : 'Rollade'}):\n`;
       response += `   • Aktiviert: ${device.enabled ? 'JA' : 'NEIN'}\n`;
+      response += `   • Zone: ${areaLabel} (${timeRange}, ${schedule.isDaytime ? 'Tag' : 'Nacht'})\n`;
       response += `   • Modus: ${autoActive ? 'Automatisch' : 'Manuell'}\n`;
       response += `   • Manueller Override: ${override ? 'JA' : 'NEIN'}\n`;
       response += `   • Aktuelle Position: Höhe ${currentHeight}` + (device.type === 'venetian' ? `, Lamelle ${currentTilt}\n` : '\n');
     }
 
     return response;
+  }
+
+  /**
+   * Resets all configured devices back to automatic mode.
+   * @returns {Promise<number>} Number of devices reset
+   */
+  async resetAllDevicesToAuto() {
+    const devices = Array.isArray(this.config.devices) ? this.config.devices : [];
+    let count = 0;
+    for (const device of devices) {
+      if (!device || !device.name) continue;
+      const cleanName = this.sanitizeDeviceName(device.name);
+      await this.setStateAsync(`devices.${cleanName}.auto`, true, true);
+      await this.setStateAsync(`devices.${cleanName}.manualOverride`, false, true);
+      this.statesCache[`${this.namespace}.devices.${cleanName}.auto`] = true;
+      delete this.manualOverrideTime[cleanName];
+      count++;
+    }
+    if (count > 0) {
+      this.runCalculationDebounced();
+    }
+    return count;
   }
 
   /**
@@ -1064,6 +1228,18 @@ class SunShadeControl extends utils.Adapter {
       if (obj.callback) {
         this.sendTo(obj.from, obj.command, { result: this.getSimulationReport(new Date()) }, obj.callback);
       }
+    } else if (obj.command === 'resetAllAuto') {
+      this.resetAllDevicesToAuto()
+        .then(count => {
+          if (obj.callback) {
+            this.sendTo(obj.from, obj.command, { result: `${count} Gerät(e) auf Automatik zurückgesetzt.` }, obj.callback);
+          }
+        })
+        .catch(err => {
+          if (obj.callback) {
+            this.sendTo(obj.from, obj.command, { error: err.message }, obj.callback);
+          }
+        });
     }
   }
 

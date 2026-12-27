@@ -128,101 +128,17 @@ const systemDictionary = {
     "en": "Wind Sensor State ID",
     "de": "Datenpunkt Windsensor"
   },
-  "Wind Speed Threshold (Alarm active above)": {
-    "en": "Wind Speed Threshold (Alarm active above)",
-    "de": "Windstärke-Schwelle (Alarm aktiv darüber)"
+  "Wind Speed Threshold (Alarm active at/above)": {
+    "en": "Wind Speed Threshold (Alarm active at/above)",
+    "de": "Windstärke-Schwelle (Alarm aktiv ab)"
+  },
+  "Wind Reset Threshold (optional hysteresis)": {
+    "en": "Wind Reset Threshold (optional hysteresis)",
+    "de": "Wind-Rücksetzschwelle (optionale Hysterese)"
   },
   "Time Settings": {
     "en": "Time Settings",
     "de": "Zeit-Einstellungen"
-  },
-  "Opening Settings (Daytime / Öffnen)": {
-    "en": "Opening Settings (Daytime / Open)",
-    "de": "Öffnungs-Einstellungen (Tag / Öffnen)"
-  },
-  "Opening Trigger Type": {
-    "en": "Opening Trigger Type",
-    "de": "Auslöser zum Öffnen"
-  },
-  "Sunrise (Sonnenaufgang)": {
-    "en": "Sunrise",
-    "de": "Sonnenaufgang"
-  },
-  "Fixed Time (Festzeit)": {
-    "en": "Fixed Time",
-    "de": "Festzeit"
-  },
-  "None / Manual Only": {
-    "en": "None / Manual Only",
-    "de": "Keine / Nur manuell"
-  },
-  "Sunrise Offset (minutes)": {
-    "en": "Sunrise Offset (minutes)",
-    "de": "Sonnenaufgang Offset (Minuten)"
-  },
-  "Fixed Opening Time (HH:MM)": {
-    "en": "Fixed Opening Time (HH:MM)",
-    "de": "Feste Öffnungszeit (HH:MM)"
-  },
-  "Earliest Opening Workdays (HH:MM)": {
-    "en": "Earliest Opening Workdays (HH:MM)",
-    "de": "Frühestes Öffnen Werktags (HH:MM)"
-  },
-  "Latest Opening Workdays (HH:MM)": {
-    "en": "Latest Opening Workdays (HH:MM)",
-    "de": "Spätestes Öffnen Werktags (HH:MM)"
-  },
-  "Earliest Opening Weekends (HH:MM)": {
-    "en": "Earliest Opening Weekends (HH:MM)",
-    "de": "Frühestes Öffnen Wochenende (HH:MM)"
-  },
-  "Latest Opening Weekends (HH:MM)": {
-    "en": "Latest Opening Weekends (HH:MM)",
-    "de": "Spätestes Öffnen Wochenende (HH:MM)"
-  },
-  "Closing Settings (Nighttime / Schließen)": {
-    "en": "Closing Settings (Nighttime / Close)",
-    "de": "Schließungs-Einstellungen (Nacht / Schließen)"
-  },
-  "Closing Trigger Type": {
-    "en": "Closing Trigger Type",
-    "de": "Auslöser zum Schließen"
-  },
-  "Sunset (Sonnenuntergang)": {
-    "en": "Sunset",
-    "de": "Sonnenuntergang"
-  },
-  "Sunset Offset (minutes)": {
-    "en": "Sunset Offset (minutes)",
-    "de": "Sonnenuntergang Offset (Minuten)"
-  },
-  "Fixed Closing Time (HH:MM)": {
-    "en": "Fixed Closing Time (HH:MM)",
-    "de": "Feste Schließzeit (HH:MM)"
-  },
-  "Earliest Closing Time (HH:MM)": {
-    "en": "Earliest Closing Time (HH:MM)",
-    "de": "Frühestes Schließen (HH:MM)"
-  },
-  "Latest Closing Time (HH:MM)": {
-    "en": "Latest Closing Time (HH:MM)",
-    "de": "Spätestes Schließen (HH:MM)"
-  },
-  "Earliest Closing Workdays (HH:MM)": {
-    "en": "Earliest Closing Workdays (HH:MM)",
-    "de": "Frühestes Schließen Werktags (HH:MM)"
-  },
-  "Latest Closing Workdays (HH:MM)": {
-    "en": "Latest Closing Workdays (HH:MM)",
-    "de": "Spätestes Schließen Werktags (HH:MM)"
-  },
-  "Earliest Closing Weekends (HH:MM)": {
-    "en": "Earliest Closing Weekends (HH:MM)",
-    "de": "Frühestes Schließen Wochenende (HH:MM)"
-  },
-  "Latest Closing Weekends (HH:MM)": {
-    "en": "Latest Closing Weekends (HH:MM)",
-    "de": "Spätestes Schließen Wochenende (HH:MM)"
   },
   "Zones & Time Settings": {
     "en": "Zones & Time Settings",
@@ -423,6 +339,30 @@ const systemDictionary = {
   "Close / Lower": {
     "en": "Close / Lower",
     "de": "Schließen / Abfahren"
+  },
+  "Manual Override Auto-Reset": {
+    "en": "Manual Override Auto-Reset",
+    "de": "Auto-Reset für manuellen Override"
+  },
+  "Auto-Reset Override after (minutes, 0 = disabled)": {
+    "en": "Auto-Reset Override after (minutes, 0 = disabled)",
+    "de": "Auto-Reset nach (Minuten, 0 = deaktiviert)"
+  },
+  "Reset manual override at night transition": {
+    "en": "Reset manual override at night transition",
+    "de": "Manuellen Override beim Nachtübergang zurücksetzen"
+  },
+  "Reset All Devices to Auto": {
+    "en": "Reset All Devices to Auto",
+    "de": "Alle Geräte auf Automatik zurücksetzen"
+  },
+  "Device Lux Sensor (Optional)": {
+    "en": "Device Lux Sensor (Optional)",
+    "de": "Geräte-Helligkeitssensor (Optional)"
+  },
+  "Device Lux Threshold": {
+    "en": "Device Lux Threshold",
+    "de": "Geräte-Helligkeitsschwelle (Lux)"
   }
 };
 
